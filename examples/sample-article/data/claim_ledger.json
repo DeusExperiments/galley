@@ -1,0 +1,12 @@
+{
+  "schema": "galley.claim_ledger/v1",
+  "claims": [
+    {
+      "id": "loop-steps",
+      "claim": "Galley editorial workflow runs in four stages from draft to verified static export",
+      "value": "4 stages (Draft HTML, Review & Mark, Agent Sync, Bake & Verify)",
+      "source": "assets/workflow.svg",
+      "status": "verified"
+    }
+  ]
+}

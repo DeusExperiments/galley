@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.galley/
+.DS_Store
+*.log
+coverage/

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 210" role="img" aria-label="Galley human-and-agent editorial loop">
+  <rect x="0" y="0" width="820" height="210" rx="10" fill="#fbf9f5" stroke="#e5dfd5"/>
+  <rect x="30" y="54" width="165" height="96" rx="8" fill="#ffffff" stroke="#d6cec2" stroke-width="1.5"/>
+  <text x="112" y="92" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#18181b">1. Draft HTML</text>
+  <text x="112" y="114" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">Clean semantic article</text>
+  <text x="112" y="131" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">+ SVG figures</text>
+
+  <line x1="195" y1="102" x2="225" y2="102" stroke="#9a3412" stroke-width="2"/>
+  <polygon points="225,97 235,102 225,107" fill="#9a3412"/>
+
+  <rect x="235" y="54" width="165" height="96" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="317" y="92" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#9a3412">2. Review &amp; Mark</text>
+  <text x="317" y="114" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">Highlights, inline edits,</text>
+  <text x="317" y="131" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">WYSIWYG on localhost</text>
+
+  <line x1="400" y1="102" x2="430" y2="102" stroke="#9a3412" stroke-width="2"/>
+  <polygon points="430,97 440,102 430,107" fill="#9a3412"/>
+
+  <rect x="440" y="54" width="165" height="96" rx="8" fill="#ffffff" stroke="#d6cec2" stroke-width="1.5"/>
+  <text x="522" y="92" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#18181b">3. Agent Sync</text>
+  <text x="522" y="114" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">annotations.md</text>
+  <text x="522" y="131" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">+ draft.md</text>
+
+  <line x1="605" y1="102" x2="635" y2="102" stroke="#0f766e" stroke-width="2"/>
+  <polygon points="635,97 645,102 635,107" fill="#0f766e"/>
+
+  <rect x="645" y="54" width="145" height="96" rx="8" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="717" y="92" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#0f766e">4. Bake &amp; Verify</text>
+  <text x="717" y="114" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">Zero-chrome HTML</text>
+  <text x="717" y="131" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11.5" fill="#52525b">+ automated checks</text>
+</svg>

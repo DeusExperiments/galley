@@ -1,0 +1,52 @@
+{
+  "name": "@deusexperiments/galley",
+  "version": "0.1.0",
+  "description": "Local-first editorial proof studio for writing, annotating, verifying, and baking technical research articles with coding agents.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "galley": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "blog",
+    "editorial",
+    "technical-writing",
+    "annotations",
+    "ai-agents",
+    "static-site",
+    "proofreading",
+    "markdown"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DeusExperiments/galley.git"
+  },
+  "homepage": "https://github.com/DeusExperiments/galley#readme",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "linkedom": "^0.18.9"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}

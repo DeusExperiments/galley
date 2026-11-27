@@ -1,0 +1,337 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type {
+  AddedSection,
+  Annotation,
+  BlockOp,
+  DraftMeta,
+  DraftState,
+  HeadingEdit,
+  InsertedParagraph,
+} from "./types.js";
+
+export interface StatePaths {
+  stateDir: string;
+  annotationsJson: string;
+  annotationsMd: string;
+  draftJson: string;
+  draftMd: string;
+}
+
+export function resolveStatePaths(articleDir: string, stateDirName = ".galley"): StatePaths {
+  const stateDir = stateDirName.startsWith("/") ? stateDirName : join(articleDir, stateDirName);
+  return {
+    stateDir,
+    annotationsJson: join(stateDir, "annotations.json"),
+    annotationsMd: join(stateDir, "annotations.md"),
+    draftJson: join(stateDir, "draft.json"),
+    draftMd: join(stateDir, "draft.md"),
+  };
+}
+
+export function emptyDraft(): DraftState {
+  return {
+    version: 1,
+    updatedAt: 0,
+    meta: {},
+    headings: {},
+    sections: [],
+    blocks: {},
+    inserts: [],
+    snapshotParagraphs: [],
+  };
+}
+
+function readJsonSafe<T>(filePath: string, fallback: T): T {
+  if (!existsSync(filePath)) return fallback;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function loadAnnotations(paths: StatePaths): Annotation[] {
+  const data = readJsonSafe<unknown>(paths.annotationsJson, []);
+  return Array.isArray(data) ? (data.filter((x) => x && typeof x === "object") as Annotation[]) : [];
+}
+
+export function loadDraft(paths: StatePaths): DraftState {
+  const raw = readJsonSafe<Partial<DraftState>>(paths.draftJson, {});
+  return normalizeDraft(raw);
+}
+
+export function normalizeDraft(raw: Partial<DraftState> | null | undefined): DraftState {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    version: typeof src.version === "number" ? src.version : 1,
+    updatedAt: Number(src.updatedAt ?? 0) || 0,
+    meta: src.meta && typeof src.meta === "object" ? (src.meta as DraftMeta) : {},
+    headings:
+      src.headings && typeof src.headings === "object"
+        ? (src.headings as Record<string, HeadingEdit>)
+        : {},
+    sections: Array.isArray(src.sections) ? (src.sections as AddedSection[]) : [],
+    blocks:
+      src.blocks && typeof src.blocks === "object"
+        ? (src.blocks as Record<string, BlockOp>)
+        : {},
+    inserts: Array.isArray(src.inserts) ? (src.inserts as InsertedParagraph[]) : [],
+    snapshotParagraphs: Array.isArray(src.snapshotParagraphs)
+      ? src.snapshotParagraphs.map(String)
+      : [],
+  };
+}
+
+export function atomicWrite(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, content, "utf8");
+  renameSync(tmp, filePath);
+}
+
+export function sortAnnotations(items: Annotation[]): Annotation[] {
+  return [...items].sort((a, b) => {
+    const pa = Number(a.paraNum ?? 0) || 0;
+    const pb = Number(b.paraNum ?? 0) || 0;
+    if (pa !== pb) return pa - pb;
+    const ca = Number(a.createdAt ?? 0) || 0;
+    const cb = Number(b.createdAt ?? 0) || 0;
+    return ca - cb;
+  });
+}
+
+export function mergeAnnotations(existing: Annotation[], incoming: Annotation[]): Annotation[] {
+  const byId = new Map<string, Annotation>();
+  for (const item of existing) {
+    if (item && typeof item === "object" && item.id) {
+      byId.set(String(item.id), item);
+    }
+  }
+  for (const item of incoming) {
+    if (item && typeof item === "object" && item.id) {
+      byId.set(String(item.id), item);
+    }
+  }
+  return sortAnnotations([...byId.values()]);
+}
+
+export function mergeDraft(existing: DraftState, incoming: Partial<DraftState>): DraftState {
+  const inc = normalizeDraft(incoming);
+  const secById = new Map<string, AddedSection>();
+  for (const s of existing.sections) {
+    if (s?.id) secById.set(String(s.id), s);
+  }
+  for (const s of inc.sections) {
+    if (s?.id) secById.set(String(s.id), s);
+  }
+
+  const insById = new Map<string, InsertedParagraph>();
+  for (const ins of existing.inserts) {
+    if (ins?.id) insById.set(String(ins.id), ins);
+  }
+  for (const ins of inc.inserts) {
+    if (ins?.id) insById.set(String(ins.id), ins);
+  }
+
+  return {
+    version: 1,
+    updatedAt: Math.max(existing.updatedAt, inc.updatedAt),
+    meta: { ...existing.meta, ...inc.meta },
+    headings: { ...existing.headings, ...inc.headings },
+    sections: [...secById.values()],
+    blocks: { ...existing.blocks, ...inc.blocks },
+    inserts: [...insById.values()],
+    snapshotParagraphs:
+      inc.snapshotParagraphs.length > 0 ? inc.snapshotParagraphs : existing.snapshotParagraphs,
+  };
+}
+
+export function inlineHtmlToMd(htmlStr: string | undefined): string {
+  let s = String(htmlStr ?? "");
+  if (!s) return "";
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, "[$2]($1)");
+  s = s.replace(/<(?:strong|b)>([\s\S]*?)<\/(?:strong|b)>/gi, "**$1**");
+  s = s.replace(/<(?:em|i)>([\s\S]*?)<\/(?:em|i)>/gi, "*$1*");
+  s = s.replace(/<code>([\s\S]*?)<\/code>/gi, "`$1`");
+  s = s.replace(/<(?:s|del|strike)>([\s\S]*?)<\/(?:s|del|strike)>/gi, "~~$1~~");
+  s = s.replace(/<mark[^>]*>([\s\S]*?)<\/mark>/gi, "==$1==");
+  s = s.replace(/<\/?(?:span|div|p)[^>]*>/gi, "");
+  s = s
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&nbsp;", " ");
+  return s.trim();
+}
+
+export function formatAnnotationsMarkdown(items: Annotation[]): string {
+  const ordered = sortAnnotations(items);
+  const lines: string[] = ["# Galley Review Annotations", ""];
+  if (ordered.length === 0) {
+    lines.push("_No annotations yet._");
+    return `${lines.join("\n")}\n`;
+  }
+  for (const item of ordered) {
+    const pnum = item.paraNum ? Number(item.paraNum) : 0;
+    const paraEnd = item.paraEnd ? Number(item.paraEnd) : 0;
+    const tag =
+      pnum && paraEnd > pnum
+        ? `**¶${pnum}–¶${paraEnd}**`
+        : pnum
+          ? `**¶${pnum}**`
+          : "**Selection**";
+    const quote = String(item.quote ?? "").replace(/\s+/g, " ").trim();
+    const note = String(item.note ?? "").trim();
+    if (item.kind === "edit") {
+      const repl = String(item.replacement ?? "").trim();
+      lines.push(`- ${tag} (inline edit)`);
+      lines.push(`  - Original: "${quote}"`);
+      lines.push(`  - Replacement: "${repl}"`);
+      if (note) lines.push(`  - Comment: ${note}`);
+    } else {
+      const color = String(item.color ?? "yellow");
+      lines.push(`- ${tag} (${color}) > "${quote}"`);
+      if (note) lines.push(`  - Comment: ${note}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatDraftMarkdown(draft: DraftState): string {
+  const lines: string[] = ["# Galley Free-Form Draft Edits", ""];
+  const hasMeta = Object.keys(draft.meta).length > 0;
+  const hasHeadings = Object.keys(draft.headings).length > 0;
+  const hasSections = draft.sections.length > 0;
+  const hasBlocks = Object.keys(draft.blocks).length > 0;
+  const hasInserts = draft.inserts.length > 0;
+
+  if (!hasMeta && !hasHeadings && !hasSections && !hasBlocks && !hasInserts) {
+    lines.push("_No free-form paragraph edits yet._");
+    return `${lines.join("\n")}\n`;
+  }
+
+  if (hasMeta) {
+    lines.push("## Edited Title & Subtitle", "");
+    if (draft.meta.title || draft.meta.titleHtml) {
+      const tMd = draft.meta.titleHtml
+        ? inlineHtmlToMd(draft.meta.titleHtml)
+        : String(draft.meta.title ?? "").trim();
+      lines.push(`- **Title**: "${tMd}"`);
+      if (draft.meta.originalTitle) {
+        lines.push(`  - Original: "${String(draft.meta.originalTitle).trim()}"`);
+      }
+    }
+    if (draft.meta.subtitle || draft.meta.subtitleHtml) {
+      const sMd = draft.meta.subtitleHtml
+        ? inlineHtmlToMd(draft.meta.subtitleHtml)
+        : String(draft.meta.subtitle ?? "").trim();
+      lines.push(`- **Subtitle**: "${sMd}"`);
+      if (draft.meta.originalSubtitle) {
+        lines.push(`  - Original: "${String(draft.meta.originalSubtitle).trim()}"`);
+      }
+    }
+    lines.push("");
+  }
+
+  if (hasHeadings) {
+    lines.push("## Edited Section Headings", "");
+    for (const [hid, rec] of Object.entries(draft.headings)) {
+      if (!rec || (!rec.text && !rec.html)) continue;
+      const hMd = rec.html ? inlineHtmlToMd(rec.html) : String(rec.text ?? "").trim();
+      lines.push(`- **#${hid}**: "${hMd}"`);
+      if (rec.originalText) {
+        lines.push(`  - Original: "${String(rec.originalText).trim()}"`);
+      }
+    }
+    lines.push("");
+  }
+
+  if (hasSections) {
+    lines.push("## Added Sections", "");
+    for (const sec of draft.sections) {
+      const stxt = sec.html ? inlineHtmlToMd(sec.html) : String(sec.text ?? "").trim();
+      if (!stxt) continue;
+      lines.push(`- **#${sec.id}** (\`${sec.position ?? "after"}\` \`${sec.anchorKey ?? ""}\`): "## ${stxt}"`);
+    }
+    lines.push("");
+  }
+
+  if (hasBlocks) {
+    lines.push("## Changed & Merged Blocks", "");
+    const sorted = Object.entries(draft.blocks).sort(([a], [b]) => {
+      const na = Number(a.replace(/\D+/g, "")) || 0;
+      const nb = Number(b.replace(/\D+/g, "")) || 0;
+      return na - nb;
+    });
+    for (const [key, rec] of sorted) {
+      if (!rec) continue;
+      const tag = rec.paraNum ? `**¶${rec.paraNum}** (\`${key}\`)` : `\`${key}\``;
+      const orig = String(rec.originalText ?? "").trim();
+      if (rec.deleted) {
+        lines.push(`- ${tag} **(deleted)**: "${orig}"`);
+      } else if (rec.mergedInto) {
+        lines.push(`- ${tag} **(merged into \`${rec.mergedInto}\`)**: "${orig}"`);
+      } else {
+        const paras = Array.isArray(rec.paragraphs)
+          ? rec.paragraphs
+          : [String(rec.text ?? "")];
+        const htmlList = Array.isArray(rec.paragraphsHtml) ? rec.paragraphsHtml : null;
+        lines.push(`- ${tag} **(edited -> ${paras.length} paragraph(s))**`);
+        if (orig) lines.push(`  - Original: "${orig}"`);
+        paras.forEach((ptxt, i) => {
+          const rendered =
+            htmlList && htmlList[i] ? inlineHtmlToMd(htmlList[i]) : String(ptxt).trim();
+          lines.push(`  - New [${i + 1}]: "${rendered}"`);
+        });
+      }
+    }
+  }
+
+  if (hasInserts) {
+    lines.push("", "## Added Standalone Paragraphs", "");
+    for (const ins of draft.inserts) {
+      const ptxt = ins.html ? inlineHtmlToMd(ins.html) : String(ins.text ?? "").trim();
+      if (!ptxt) continue;
+      lines.push(`- Inserted \`${ins.position ?? "after"}\` \`${ins.anchorKey ?? ""}\`: "${ptxt}"`);
+    }
+  }
+
+  if (draft.snapshotParagraphs.length > 0) {
+    lines.push("", "## Full Live Paragraph Stream", "");
+    draft.snapshotParagraphs.forEach((ptxt, i) => {
+      lines.push(`**¶${i + 1}** ${String(ptxt).trim()}`, "");
+    });
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function saveAnnotations(paths: StatePaths, items: Annotation[]): void {
+  const ordered = sortAnnotations(items);
+  atomicWrite(paths.annotationsJson, `${JSON.stringify(ordered, null, 2)}\n`);
+  atomicWrite(paths.annotationsMd, formatAnnotationsMarkdown(ordered));
+}
+
+export function saveDraft(paths: StatePaths, draft: DraftState): void {
+  atomicWrite(paths.draftJson, `${JSON.stringify(draft, null, 2)}\n`);
+  atomicWrite(paths.draftMd, formatDraftMarkdown(draft));
+}
+
+export function formatFeedbackBundle(paths: StatePaths): string {
+  const anns = loadAnnotations(paths);
+  const draft = loadDraft(paths);
+  return [
+    "# Galley Feedback Bundle",
+    "",
+    formatAnnotationsMarkdown(anns).trim(),
+    "",
+    "---",
+    "",
+    formatDraftMarkdown(draft).trim(),
+    "",
+  ].join("\n");
+}
