@@ -2,6 +2,13 @@
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { bakeArticle } from "./bake.js";
+import {
+  captureRevision,
+  diffRevisions,
+  formatDiffMarkdown,
+  listRevisions,
+  restoreRevision,
+} from "./history.js";
 import { initArticle } from "./init.js";
 import { startServer } from "./server.js";
 import { formatFeedbackBundle, resolveStatePaths } from "./state.js";
@@ -24,6 +31,9 @@ Usage:
 
   galley feedback [dir] [--state-dir .galley] [--out <file.md>]
       Print or export an agent-ready Markdown bundle of annotations and draft edits.
+
+  galley history <list|save|diff|restore> [dir] [args...]
+      Inspect, save named milestones, diff, or non-destructively restore document versions.
 `;
 
 interface ParsedArgs {
@@ -37,7 +47,7 @@ function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
   const booleans = new Set<string>();
-  const valueFlags = new Set(["--title", "--port", "--host", "--state-dir", "--out", "--forbid"]);
+  const valueFlags = new Set(["--title", "--port", "--host", "--state-dir", "--out", "--forbid", "--label", "--file"]);
 
   let i = 0;
   while (i < argv.length) {
@@ -176,6 +186,80 @@ export async function runCli(argv: string[]): Promise<number> {
       process.stdout.write(bundle);
     }
     return 0;
+  }
+
+  if (parsed.cmd === "history") {
+    const sub = parsed.positionals[0] ?? "list";
+    const dir = resolve(parsed.positionals[1] ?? ".");
+    const paths = resolveStatePaths(dir, getFlag(parsed, "--state-dir") ?? ".galley");
+
+    if (sub === "list") {
+      const res = listRevisions(paths.stateDir, { namedOnly: parsed.booleans.has("--named") });
+      if (parsed.booleans.has("--json")) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.revisions.length === 0) {
+        console.log("No revisions recorded yet.");
+      } else {
+        for (const rev of res.revisions) {
+          const head = rev.id === res.headId ? " *" : "";
+          const label = rev.label ? ` "${rev.label}"` : "";
+          console.log(
+            `${rev.id}${head} [${rev.author}/${rev.trigger}] +${rev.summary.wordsAdded}/-${rev.summary.wordsRemoved}w${label}`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    if (sub === "save") {
+      const label = getFlag(parsed, "--label");
+      const res = captureRevision({
+        rootDir: dir,
+        stateDir: paths.stateDir,
+        author: "human",
+        trigger: label ? "named" : "autosave",
+        label,
+        force: parsed.booleans.has("--force"),
+      });
+      console.log(`${res.created ? "Saved" : "Updated"} ${res.revision.id}${res.revision.label ? ` ("${res.revision.label}")` : ""}`);
+      return 0;
+    }
+
+    if (sub === "diff") {
+      const a = parsed.positionals[2];
+      const b = parsed.positionals[3];
+      if (!a) {
+        console.error("Usage: galley history diff <dir> <revId> [otherRevId]");
+        return 2;
+      }
+      const diff = b ? diffRevisions(paths.stateDir, a, b) : diffRevisions(paths.stateDir, undefined as unknown as null, a);
+      if (parsed.booleans.has("--json")) {
+        console.log(JSON.stringify(diff, null, 2));
+      } else {
+        process.stdout.write(formatDiffMarkdown(diff));
+      }
+      return 0;
+    }
+
+    if (sub === "restore") {
+      const revId = parsed.positionals[2];
+      if (!revId) {
+        console.error("Usage: galley history restore <dir> <revId> [--with-annotations] [--file <path>]");
+        return 2;
+      }
+      const res = restoreRevision({
+        rootDir: dir,
+        stateDir: paths.stateDir,
+        revId,
+        includeAnnotations: parsed.booleans.has("--with-annotations"),
+        files: parsed.flags.get("--file"),
+      });
+      console.log(`Restored ${revId} -> new revision ${res.revision.id} (${res.restoredFiles.length} file(s))`);
+      return 0;
+    }
+
+    console.error(`Unknown history subcommand: ${sub}`);
+    return 2;
   }
 
   console.error(`Unknown command: ${parsed.cmd}\nRun 'galley --help' for usage.`);

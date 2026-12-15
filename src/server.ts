@@ -1,7 +1,18 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  captureRevision,
+  diffRevisions,
+  formatDiffMarkdown,
+  getRevision,
+  isTrackedTextRelPath,
+  labelRevision,
+  listRevisions,
+  readRevisionFile,
+  restoreRevision,
+} from "./history.js";
 import {
   loadAnnotations,
   loadDraft,
@@ -43,6 +54,8 @@ export interface ServeOptions {
   port?: number;
   stateDir?: string;
   injectStudio?: boolean;
+  enableHistory?: boolean;
+  watchExternal?: boolean;
   quiet?: boolean;
 }
 
@@ -118,13 +131,19 @@ async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; data: unk
 export function injectStudioAssets(html: string): string {
   let out = html;
   const cssTag = '<link rel="stylesheet" href="/__galley/studio.css" data-galley-injected="1">';
+  const histCssTag = '<link rel="stylesheet" href="/__galley/history.css" data-galley-injected="1">';
   const jsTag = '<script src="/__galley/studio.js" defer data-galley-injected="1"></script>';
+  const histJsTag = '<script src="/__galley/history.js" defer data-galley-injected="1"></script>';
 
   if (!out.includes("/__galley/studio.css")) {
-    out = /<\/head>/i.test(out) ? out.replace(/<\/head>/i, `  ${cssTag}\n</head>`) : `${cssTag}\n${out}`;
+    out = /<\/head>/i.test(out)
+      ? out.replace(/<\/head>/i, `  ${cssTag}\n  ${histCssTag}\n</head>`)
+      : `${cssTag}\n${histCssTag}\n${out}`;
   }
   if (!out.includes("/__galley/studio.js")) {
-    out = /<\/body>/i.test(out) ? out.replace(/<\/body>/i, `  ${jsTag}\n</body>`) : `${out}\n${jsTag}`;
+    out = /<\/body>/i.test(out)
+      ? out.replace(/<\/body>/i, `  ${jsTag}\n  ${histJsTag}\n</body>`)
+      : `${out}\n${jsTag}\n${histJsTag}`;
   }
   return out;
 }
@@ -134,10 +153,11 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const host = opts.host ?? "127.0.0.1";
   const port = opts.port ?? 8766;
   const injectStudio = opts.injectStudio ?? true;
+  const enableHistory = opts.enableHistory ?? true;
+  const watchExternal = opts.watchExternal ?? true;
   const statePaths = resolveStatePaths(rootDir, opts.stateDir ?? ".galley");
   const clientDir = getClientAssetDir();
 
-  // Simple serialized promise chain so concurrent POST/PUT writes stay lossless
   let writeQueue: Promise<void> = Promise.resolve();
   const enqueueWrite = <T>(fn: () => T): Promise<T> => {
     const next = writeQueue.then(fn, fn);
@@ -148,13 +168,82 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     return next;
   };
 
+  let closed = false;
+  let suppressWatchUntil = 0;
+  let humanAutosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let externalEditTimer: ReturnType<typeof setTimeout> | null = null;
+  let fsWatcher: FSWatcher | null = null;
+
+  const scheduleHumanAutosave = () => {
+    if (!enableHistory || closed) return;
+    if (humanAutosaveTimer) clearTimeout(humanAutosaveTimer);
+    humanAutosaveTimer = setTimeout(() => {
+      humanAutosaveTimer = null;
+      if (closed) return;
+      void enqueueWrite(() =>
+        captureRevision({
+          rootDir,
+          stateDir: statePaths.stateDir,
+          author: "human",
+          trigger: "autosave",
+        }),
+      );
+    }, 1200);
+    humanAutosaveTimer.unref?.();
+  };
+
+  if (enableHistory) {
+    captureRevision({
+      rootDir,
+      stateDir: statePaths.stateDir,
+      author: "system",
+      trigger: "initial",
+    });
+  }
+
+  if (enableHistory && watchExternal && existsSync(rootDir)) {
+    try {
+      fsWatcher = watch(rootDir, { recursive: true }, (_ev, filename) => {
+        if (closed || !filename) return;
+        if (Date.now() < suppressWatchUntil) return;
+        const norm = String(filename).replaceAll("\\", "/");
+        if (norm.startsWith(".") || norm.includes("/.") || norm.startsWith("dist/") || norm.startsWith("node_modules/")) {
+          return;
+        }
+        if (!isTrackedTextRelPath(norm)) return;
+        if (externalEditTimer) clearTimeout(externalEditTimer);
+        externalEditTimer = setTimeout(() => {
+          externalEditTimer = null;
+          if (closed || Date.now() < suppressWatchUntil) return;
+          void enqueueWrite(() =>
+            captureRevision({
+              rootDir,
+              stateDir: statePaths.stateDir,
+              author: "agent",
+              trigger: "external-edit",
+            }),
+          );
+        }, 450);
+        externalEditTimer.unref?.();
+      });
+      fsWatcher.on("error", () => {});
+    } catch {
+      fsWatcher = null;
+    }
+  }
+
   const server = createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
     const rawUrl = req.url ?? "/";
     const cleanPath = decodeURIComponent(rawUrl.split("?", 1)[0] || "/");
 
     if (method === "OPTIONS") {
-      if (cleanPath === "/api/annotations" || cleanPath === "/api/draft" || cleanPath === "/api/health") {
+      if (
+        cleanPath === "/api/annotations" ||
+        cleanPath === "/api/draft" ||
+        cleanPath === "/api/health" ||
+        cleanPath.startsWith("/api/history")
+      ) {
         res.writeHead(204, corsHeaders(req));
         res.end();
         return;
@@ -201,6 +290,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
           saveAnnotations(statePaths, merged);
           return merged;
         });
+        scheduleHumanAutosave();
         sendJson(req, res, 200, { ok: true, count: finalItems.length, annotations: finalItems });
         return;
       }
@@ -235,6 +325,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
           saveDraft(statePaths, merged);
           return merged;
         });
+        scheduleHumanAutosave();
         sendJson(req, res, 200, { ok: true, draft: finalDraft });
         return;
       }
@@ -242,10 +333,148 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       return;
     }
 
+    if (cleanPath === "/api/history" && method === "GET") {
+      const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
+      const namedOnly = qs.get("named") === "1" || qs.get("named") === "true";
+      const all = await enqueueWrite(() => listRevisions(statePaths.stateDir, { namedOnly: false }));
+      const filtered = namedOnly
+        ? { headId: all.headId, revisions: all.revisions.filter((r) => Boolean(r.label) || r.trigger === "named") }
+        : all;
+      sendJson(req, res, 200, { ...filtered, totalCount: all.revisions.length });
+      return;
+    }
+
+    if (cleanPath === "/api/history/snapshot" && method === "POST") {
+      const parsed = await readJsonBody(req);
+      if (!parsed.ok) {
+        sendText(res, parsed.code, parsed.error);
+        return;
+      }
+      const bodyObj = (parsed.data && typeof parsed.data === "object" ? parsed.data : {}) as Record<string, unknown>;
+      const label = typeof bodyObj.label === "string" && bodyObj.label.trim() ? bodyObj.label.trim() : undefined;
+      const author = bodyObj.author === "agent" || bodyObj.author === "system" ? bodyObj.author : "human";
+      const result = await enqueueWrite(() =>
+        captureRevision({
+          rootDir,
+          stateDir: statePaths.stateDir,
+          author,
+          trigger: label ? "named" : "autosave",
+          label,
+          force: Boolean(bodyObj.force),
+        }),
+      );
+      sendJson(req, res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (cleanPath.startsWith("/api/history/")) {
+      const rest = cleanPath.slice("/api/history/".length).split("/").filter(Boolean);
+      const revId = rest[0];
+      const action = rest[1] ?? "";
+      if (!revId) {
+        sendText(res, 400, "Missing revision id");
+        return;
+      }
+
+      if (!action && method === "GET") {
+        const rev = await enqueueWrite(() => getRevision(statePaths.stateDir, revId));
+        if (!rev) {
+          sendText(res, 404, "Revision not found");
+          return;
+        }
+        sendJson(req, res, 200, { revision: rev });
+        return;
+      }
+
+      if (action === "diff" && method === "GET") {
+        const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
+        const against = qs.has("against") ? (qs.get("against") || null) : undefined;
+        try {
+          const diff = await enqueueWrite(() => {
+            const targetRev = getRevision(statePaths.stateDir, revId);
+            if (!targetRev) throw new Error("Revision not found");
+            const fromId = against === undefined ? targetRev.parentId : against;
+            return diffRevisions(statePaths.stateDir, fromId, revId);
+          });
+          if (qs.get("format") === "md") {
+            sendText(res, 200, formatDiffMarkdown(diff));
+            return;
+          }
+          sendJson(req, res, 200, diff);
+        } catch (err) {
+          sendText(res, 404, (err as Error).message);
+        }
+        return;
+      }
+
+      if (action === "file" && method === "GET") {
+        const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
+        const relPath = qs.get("path") ?? "";
+        if (!relPath) {
+          sendText(res, 400, "Missing path query param");
+          return;
+        }
+        const content = await enqueueWrite(() => readRevisionFile(statePaths.stateDir, revId, relPath));
+        if (content === null) {
+          sendText(res, 404, "File not found in revision");
+          return;
+        }
+        sendText(res, 200, content);
+        return;
+      }
+
+      if (action === "label" && method === "POST") {
+        const parsed = await readJsonBody(req);
+        if (!parsed.ok) {
+          sendText(res, parsed.code, parsed.error);
+          return;
+        }
+        const bodyObj = (parsed.data && typeof parsed.data === "object" ? parsed.data : {}) as Record<string, unknown>;
+        const label = typeof bodyObj.label === "string" ? bodyObj.label : "";
+        const updated = await enqueueWrite(() => labelRevision(statePaths.stateDir, revId, label));
+        if (!updated) {
+          sendText(res, 404, "Revision not found");
+          return;
+        }
+        sendJson(req, res, 200, { ok: true, revision: updated });
+        return;
+      }
+
+      if (action === "restore" && method === "POST") {
+        const parsed = await readJsonBody(req);
+        if (!parsed.ok) {
+          sendText(res, parsed.code, parsed.error);
+          return;
+        }
+        const bodyObj = (parsed.data && typeof parsed.data === "object" ? parsed.data : {}) as Record<string, unknown>;
+        const includeAnnotations = Boolean(bodyObj.includeAnnotations);
+        const files = Array.isArray(bodyObj.files) ? bodyObj.files.map(String) : undefined;
+        try {
+          const result = await enqueueWrite(() => {
+            suppressWatchUntil = Date.now() + 1500;
+            return restoreRevision({
+              rootDir,
+              stateDir: statePaths.stateDir,
+              revId,
+              includeAnnotations,
+              files,
+            });
+          });
+          sendJson(req, res, 200, { ok: true, ...result });
+        } catch (err) {
+          sendText(res, 404, (err as Error).message);
+        }
+        return;
+      }
+
+      sendText(res, 404, "Not Found");
+      return;
+    }
+
     // Serve injected Galley assets
     if (cleanPath.startsWith("/__galley/") && method === "GET") {
       const name = cleanPath.slice("/__galley/".length);
-      if (!["studio.js", "studio.css", "editorial.css", "reader.js"].includes(name)) {
+      if (!["studio.js", "studio.css", "editorial.css", "reader.js", "history.js", "history.css"].includes(name)) {
         sendText(res, 404, "Not Found");
         return;
       }
@@ -327,6 +556,19 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     port: actualPort,
     close: () =>
       new Promise<void>((resolveClose, rejectClose) => {
+        closed = true;
+        if (humanAutosaveTimer) {
+          clearTimeout(humanAutosaveTimer);
+          humanAutosaveTimer = null;
+        }
+        if (externalEditTimer) {
+          clearTimeout(externalEditTimer);
+          externalEditTimer = null;
+        }
+        if (fsWatcher) {
+          fsWatcher.close();
+          fsWatcher = null;
+        }
         server.close((err) => (err ? rejectClose(err) : resolveClose()));
       }),
   };

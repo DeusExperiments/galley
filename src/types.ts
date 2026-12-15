@@ -113,3 +113,63 @@ export interface BakeResult {
     strippedStudioNodes: number;
   };
 }
+
+export type HistoryAuthor = "human" | "agent" | "system";
+
+export type HistoryTrigger =
+  | "initial"
+  | "autosave"
+  | "named"
+  | "external-edit"
+  | "restore"
+  | "bake";
+
+export interface HistorySummary {
+  filesChanged: number;
+  wordsAdded: number;
+  wordsRemoved: number;
+  annotationsCount: number;
+}
+
+export interface HistoryRevision {
+  id: string;
+  parentId: string | null;
+  timestamp: number;
+  author: HistoryAuthor;
+  trigger: HistoryTrigger;
+  label?: string;
+  restoredFrom?: string;
+  summary: HistorySummary;
+  files: Record<string, string>;
+  pdfBlob?: string;
+}
+
+export interface HistoryIndex {
+  version: number;
+  headId: string | null;
+  revisions: HistoryRevision[];
+}
+
+export interface DiffOp {
+  op: "equal" | "insert" | "delete";
+  text: string;
+}
+
+export interface FileDiff {
+  path: string;
+  status: "added" | "removed" | "modified" | "unchanged";
+  wordsAdded: number;
+  wordsRemoved: number;
+  ops: DiffOp[];
+}
+
+export interface RevisionDiff {
+  fromId: string | null;
+  toId: string;
+  files: FileDiff[];
+  summary: {
+    filesChanged: number;
+    wordsAdded: number;
+    wordsRemoved: number;
+  };
+}
