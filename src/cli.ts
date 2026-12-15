@@ -10,6 +10,9 @@ import {
   restoreRevision,
 } from "./history.js";
 import { initArticle } from "./init.js";
+import { bakeLatex } from "./latex/bake.js";
+import { detectLatexEntry } from "./latex/compiler.js";
+import { verifyLatex } from "./latex/verify.js";
 import { startServer } from "./server.js";
 import { formatFeedbackBundle, resolveStatePaths } from "./state.js";
 import { verifyArticle } from "./verify.js";
@@ -20,14 +23,14 @@ Usage:
   galley init <dir> [--title "..."] [--force]
       Scaffold a starter article with editorial theme, SVG figure, and claim ledger.
 
-  galley serve [dir|file.pdf] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--no-inject]
-      Start the loopback review & WYSIWYG studio server (HTML or PDF + SyncTeX) with live JSON + Markdown sync.
+  galley serve [dir|file.pdf|file.tex] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--tex <file.tex>] [--engine <cmd>] [--no-watch] [--no-inject]
+      Start the loopback review & WYSIWYG studio server (HTML, PDF, or live LaTeX + SyncTeX) with live JSON + Markdown sync.
 
-  galley bake [dir] [--out dist] [--state-dir .galley] [--no-md]
-      Apply .galley/draft.json edits into clean zero-chrome static HTML (+ synced index.md).
+  galley bake [dir|file.tex] [--out dist] [--state-dir .galley] [--no-md] [--compile] [--engine <cmd>]
+      Apply .galley/draft.json edits into clean zero-chrome static HTML (+ synced index.md) or clean patched LaTeX project.
 
-  galley verify [dir] [--strict] [--json] [--forbid <marker>]
-      Run pre-publish checks: privacy leaks, assets, SVG bounds, duplicate sentences, MD↔HTML parity, claim ledger.
+  galley verify [dir|file.tex] [--strict] [--json] [--forbid <marker>]
+      Run pre-publish checks for HTML/MD articles or LaTeX projects (privacy leaks, assets, SVG/TeX diagnostics, claim ledger).
 
   galley feedback [dir] [--state-dir .galley] [--out <file.md>]
       Print or export an agent-ready Markdown bundle of annotations and draft edits.
@@ -47,7 +50,19 @@ function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
   const booleans = new Set<string>();
-  const valueFlags = new Set(["--title", "--port", "--host", "--state-dir", "--out", "--forbid", "--label", "--file", "--pdf"]);
+  const valueFlags = new Set([
+    "--title",
+    "--port",
+    "--host",
+    "--state-dir",
+    "--out",
+    "--forbid",
+    "--label",
+    "--file",
+    "--pdf",
+    "--tex",
+    "--engine",
+  ]);
 
   let i = 0;
   while (i < argv.length) {
@@ -125,7 +140,10 @@ export async function runCli(argv: string[]): Promise<number> {
       port,
       stateDir: getFlag(parsed, "--state-dir") ?? ".galley",
       injectStudio: !parsed.booleans.has("--no-inject"),
+      watchExternal: !parsed.booleans.has("--no-watch"),
       pdfFile: getFlag(parsed, "--pdf"),
+      texFile: getFlag(parsed, "--tex"),
+      texEngine: getFlag(parsed, "--engine"),
     });
 
     const shutdown = async () => {
@@ -140,6 +158,22 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (parsed.cmd === "bake") {
     const dir = parsed.positionals[0] ?? ".";
+    const texFlag = getFlag(parsed, "--tex");
+    const detectedLatex = texFlag ? { rootDir: resolve(dir), texEntry: texFlag } : detectLatexEntry(dir);
+    if (detectedLatex) {
+      const out = getFlag(parsed, "--out") ?? resolve(detectedLatex.rootDir, "dist");
+      const res = await bakeLatex({
+        sourceDir: detectedLatex.rootDir,
+        texEntry: detectedLatex.texEntry,
+        outDir: out,
+        stateDir: getFlag(parsed, "--state-dir") ?? ".galley",
+        compilePdf: parsed.booleans.has("--compile"),
+        engine: getFlag(parsed, "--engine"),
+      });
+      console.log(`Baked clean LaTeX project -> ${res.outDir}`);
+      console.log(`Entry: ${res.texEntry}, appliedPatches=${res.appliedPatches}${res.compiledPdfPath ? `, pdf=${res.compiledPdfPath}` : ""}`);
+      return 0;
+    }
     const out = getFlag(parsed, "--out") ?? resolve(dir, "dist");
     const res = bakeArticle({
       articleDir: dir,
@@ -156,11 +190,20 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (parsed.cmd === "verify") {
     const dir = parsed.positionals[0] ?? ".";
-    const report = verifyArticle({
-      articleDir: dir,
-      forbidMarkers: parsed.flags.get("--forbid") ?? [],
-      strict: parsed.booleans.has("--strict"),
-    });
+    const texFlag = getFlag(parsed, "--tex");
+    const detectedLatex = texFlag ? { rootDir: resolve(dir), texEntry: texFlag } : detectLatexEntry(dir);
+    const report = detectedLatex
+      ? verifyLatex({
+          projectDir: detectedLatex.rootDir,
+          texEntry: detectedLatex.texEntry,
+          forbidMarkers: parsed.flags.get("--forbid") ?? [],
+          strict: parsed.booleans.has("--strict"),
+        })
+      : verifyArticle({
+          articleDir: dir,
+          forbidMarkers: parsed.flags.get("--forbid") ?? [],
+          strict: parsed.booleans.has("--strict"),
+        });
     if (parsed.booleans.has("--json")) {
       console.log(JSON.stringify(report, null, 2));
     } else {

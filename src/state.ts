@@ -8,6 +8,7 @@ import type {
   DraftState,
   HeadingEdit,
   InsertedParagraph,
+  TexPatch,
 } from "./types.js";
 
 export interface StatePaths {
@@ -80,6 +81,7 @@ export function normalizeDraft(raw: Partial<DraftState> | null | undefined): Dra
     snapshotParagraphs: Array.isArray(src.snapshotParagraphs)
       ? src.snapshotParagraphs.map(String)
       : [],
+    ...(Array.isArray(src.texPatches) ? { texPatches: src.texPatches as TexPatch[] } : {}),
   };
 }
 
@@ -137,6 +139,14 @@ export function mergeDraft(existing: DraftState, incoming: Partial<DraftState>):
     if (ins?.id) insById.set(String(ins.id), ins);
   }
 
+  const patchById = new Map<string, TexPatch>();
+  for (const p of existing.texPatches ?? []) {
+    if (p?.id) patchById.set(String(p.id), p);
+  }
+  for (const p of inc.texPatches ?? []) {
+    if (p?.id) patchById.set(String(p.id), p);
+  }
+
   return {
     version: 1,
     updatedAt: Math.max(existing.updatedAt, inc.updatedAt),
@@ -147,6 +157,7 @@ export function mergeDraft(existing: DraftState, incoming: Partial<DraftState>):
     inserts: [...insById.values()],
     snapshotParagraphs:
       inc.snapshotParagraphs.length > 0 ? inc.snapshotParagraphs : existing.snapshotParagraphs,
+    ...(patchById.size > 0 ? { texPatches: [...patchById.values()] } : {}),
   };
 }
 
@@ -225,8 +236,9 @@ export function formatDraftMarkdown(draft: DraftState): string {
   const hasSections = draft.sections.length > 0;
   const hasBlocks = Object.keys(draft.blocks).length > 0;
   const hasInserts = draft.inserts.length > 0;
+  const hasTexPatches = Array.isArray(draft.texPatches) && draft.texPatches.length > 0;
 
-  if (!hasMeta && !hasHeadings && !hasSections && !hasBlocks && !hasInserts) {
+  if (!hasMeta && !hasHeadings && !hasSections && !hasBlocks && !hasInserts && !hasTexPatches) {
     lines.push("_No free-form paragraph edits yet._");
     return `${lines.join("\n")}\n`;
   }
@@ -314,6 +326,17 @@ export function formatDraftMarkdown(draft: DraftState): string {
       const ptxt = ins.html ? inlineHtmlToMd(ins.html) : String(ins.text ?? "").trim();
       if (!ptxt) continue;
       lines.push(`- Inserted \`${ins.position ?? "after"}\` \`${ins.anchorKey ?? ""}\`: "${ptxt}"`);
+    }
+  }
+
+  if (hasTexPatches) {
+    lines.push("", "## Queued LaTeX Source Patches", "");
+    for (const patch of draft.texPatches ?? []) {
+      lines.push(`- \`${patch.file}:${patch.startLine}-${patch.endLine}\` (\`${patch.id}\`)`);
+      lines.push("  - Original:");
+      lines.push("    ```tex", ...patch.original.split(/\r?\n/).map((l) => `    ${l}`), "    ```");
+      lines.push("  - Replacement:");
+      lines.push("    ```tex", ...patch.replacement.split(/\r?\n/).map((l) => `    ${l}`), "    ```");
     }
   }
 

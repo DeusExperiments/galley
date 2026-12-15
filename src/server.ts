@@ -15,6 +15,12 @@ import {
   restoreRevision,
 } from "./history.js";
 import {
+  applyTexWindowEdit,
+  compileLatex,
+  detectLatexEntry,
+  readTexWindow,
+} from "./latex/compiler.js";
+import {
   findSyncTexForPdf,
   forwardSearch,
   inverseSearch,
@@ -66,6 +72,8 @@ export interface ServeOptions {
   enableHistory?: boolean;
   watchExternal?: boolean;
   pdfFile?: string;
+  texFile?: string;
+  texEngine?: string;
   mode?: "auto" | "html" | "pdf" | "latex";
   quiet?: boolean;
 }
@@ -93,21 +101,48 @@ function getPdfJsRoot(): string | null {
 }
 
 function resolveServeTarget(opts: ServeOptions): {
-  mode: "html" | "pdf";
+  mode: "html" | "pdf" | "latex";
   rootDir: string;
   pdfPath: string | null;
+  texEntry: string | null;
 } {
   const target = resolve(opts.articleDir);
+  if (opts.texFile) {
+    const texAbs = resolve(opts.texFile);
+    const rootDir = existsSync(target) && statSync(target).isDirectory() ? target : dirname(texAbs);
+    const texEntry = basename(texAbs);
+    const pdfPath = join(rootDir, `${texEntry.replace(/\.tex$/i, "")}.pdf`);
+    return { mode: "latex", rootDir, pdfPath, texEntry };
+  }
   if (opts.pdfFile) {
     const pdfPath = resolve(opts.pdfFile);
     const rootDir = existsSync(target) && statSync(target).isDirectory() ? target : dirname(pdfPath);
-    return { mode: "pdf", rootDir, pdfPath };
+    return { mode: "pdf", rootDir, pdfPath, texEntry: null };
   }
-  if (existsSync(target) && statSync(target).isFile() && extname(target).toLowerCase() === ".pdf") {
-    return { mode: "pdf", rootDir: dirname(target), pdfPath: target };
+  if (existsSync(target) && statSync(target).isFile()) {
+    const ext = extname(target).toLowerCase();
+    if (ext === ".tex") {
+      const rootDir = dirname(target);
+      const texEntry = basename(target);
+      return { mode: "latex", rootDir, pdfPath: join(rootDir, `${texEntry.replace(/\.tex$/i, "")}.pdf`), texEntry };
+    }
+    if (ext === ".pdf") {
+      return { mode: "pdf", rootDir: dirname(target), pdfPath: target, texEntry: null };
+    }
   }
   if (opts.mode === "html") {
-    return { mode: "html", rootDir: target, pdfPath: null };
+    return { mode: "html", rootDir: target, pdfPath: null, texEntry: null };
+  }
+  if (opts.mode !== "pdf") {
+    const detectedTex = detectLatexEntry(target);
+    if (detectedTex) {
+      return {
+        mode: "latex",
+        rootDir: detectedTex.rootDir,
+        pdfPath: join(detectedTex.rootDir, `${detectedTex.texEntry.replace(/\.tex$/i, "")}.pdf`),
+        texEntry: detectedTex.texEntry,
+      };
+    }
   }
   if (existsSync(target) && statSync(target).isDirectory() && !existsSync(join(target, "index.html"))) {
     const pdfs = readdirSync(target)
@@ -115,11 +150,11 @@ function resolveServeTarget(opts: ServeOptions): {
       .sort();
     if (pdfs.length === 1 || opts.mode === "pdf") {
       if (pdfs.length > 0) {
-        return { mode: "pdf", rootDir: target, pdfPath: join(target, pdfs[0]) };
+        return { mode: "pdf", rootDir: target, pdfPath: join(target, pdfs[0]), texEntry: null };
       }
     }
   }
-  return { mode: "html", rootDir: target, pdfPath: null };
+  return { mode: "html", rootDir: target, pdfPath: null, texEntry: null };
 }
 
 function sendPdfWithRange(req: IncomingMessage, res: ServerResponse, pdfPath: string, headOnly: boolean): void {
@@ -239,7 +274,9 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const resolvedTarget = resolveServeTarget(opts);
   const rootDir = resolvedTarget.rootDir;
   const serverMode = resolvedTarget.mode;
-  const activePdfPath = resolvedTarget.pdfPath;
+  const isPdfLike = serverMode === "pdf" || serverMode === "latex";
+  const texEntry = resolvedTarget.texEntry;
+  let activePdfPath = resolvedTarget.pdfPath;
   const host = opts.host ?? "127.0.0.1";
   const port = opts.port ?? 8766;
   const injectStudio = opts.injectStudio ?? true;
@@ -248,6 +285,45 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const statePaths = resolveStatePaths(rootDir, opts.stateDir ?? ".galley");
   const clientDir = getClientAssetDir();
   const pdfJsRoot = getPdfJsRoot();
+  const sseClients = new Set<ServerResponse>();
+  let compileInFlight: Promise<Awaited<ReturnType<typeof compileLatex>>> | null = null;
+
+  const broadcastLatexCompiled = (res: Awaited<ReturnType<typeof compileLatex>>) => {
+    const payload = `event: compiled\ndata: ${JSON.stringify({
+      ok: res.ok,
+      engine: res.engine,
+      durationMs: res.durationMs,
+      hasSyncTex: Boolean(res.synctexPath),
+      errorSummary: res.errorSummary,
+      warningsCount: res.warnings.length,
+    })}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const triggerLatexCompile = async () => {
+    if (serverMode !== "latex" || !texEntry) {
+      throw new Error("Not in LaTeX mode");
+    }
+    if (compileInFlight) return compileInFlight;
+    compileInFlight = (async () => {
+      suppressWatchUntil = Date.now() + 1800;
+      const res = await compileLatex({ rootDir, texEntry, engine: opts.texEngine });
+      if (res.pdfPath) activePdfPath = res.pdfPath;
+      broadcastLatexCompiled(res);
+      return res;
+    })();
+    try {
+      return await compileInFlight;
+    } finally {
+      compileInFlight = null;
+    }
+  };
 
   let cachedSyncTexPath: string | null = null;
   let cachedSyncTexMtime = -1;
@@ -305,12 +381,24 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     humanAutosaveTimer.unref?.();
   };
 
+  if (serverMode === "latex" && texEntry) {
+    const texPath = join(rootDir, texEntry);
+    const needsBuild =
+      !activePdfPath ||
+      !existsSync(activePdfPath) ||
+      (existsSync(texPath) && statSync(texPath).mtimeMs > statSync(activePdfPath).mtimeMs);
+    if (needsBuild) {
+      await triggerLatexCompile();
+    }
+  }
+
   if (enableHistory) {
     captureRevision({
       rootDir,
       stateDir: statePaths.stateDir,
       author: "system",
       trigger: "initial",
+      pdfPath: activePdfPath ?? undefined,
     });
   }
 
@@ -328,14 +416,18 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         externalEditTimer = setTimeout(() => {
           externalEditTimer = null;
           if (closed || Date.now() < suppressWatchUntil) return;
-          void enqueueWrite(() =>
+          void enqueueWrite(async () => {
+            if (serverMode === "latex" && texEntry) {
+              await triggerLatexCompile();
+            }
             captureRevision({
               rootDir,
               stateDir: statePaths.stateDir,
               author: "agent",
               trigger: "external-edit",
-            }),
-          );
+              pdfPath: activePdfPath ?? undefined,
+            });
+          });
         }, 450);
         externalEditTimer.unref?.();
       });
@@ -355,7 +447,9 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         cleanPath === "/api/annotations" ||
         cleanPath === "/api/draft" ||
         cleanPath === "/api/health" ||
-        cleanPath.startsWith("/api/history")
+        cleanPath.startsWith("/api/history") ||
+        cleanPath.startsWith("/api/latex") ||
+        cleanPath.startsWith("/api/synctex")
       ) {
         res.writeHead(204, corsHeaders(req));
         res.end();
@@ -376,19 +470,19 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       return;
     }
 
-    if (serverMode === "pdf" && cleanPath === "/api/pdf/info" && method === "GET") {
+    if (isPdfLike && cleanPath === "/api/pdf/info" && method === "GET") {
       const stDoc = getSyncTexDoc();
       sendJson(req, res, 200, {
-        mode: "pdf",
-        title: activePdfPath ? basename(activePdfPath) : "PDF Proof",
+        mode: serverMode,
+        title: texEntry ?? (activePdfPath ? basename(activePdfPath) : "PDF Proof"),
         pdfName: activePdfPath ? basename(activePdfPath) : null,
         hasSyncTex: Boolean(stDoc),
-        texEntry: null,
+        texEntry,
       });
       return;
     }
 
-    if (serverMode === "pdf" && cleanPath === "/api/synctex/inverse" && method === "GET") {
+    if (isPdfLike && cleanPath === "/api/synctex/inverse" && method === "GET") {
       const stDoc = getSyncTexDoc();
       if (!stDoc) {
         sendJson(req, res, 200, { location: null });
@@ -406,7 +500,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       return;
     }
 
-    if (serverMode === "pdf" && cleanPath === "/api/synctex/forward" && method === "GET") {
+    if (isPdfLike && cleanPath === "/api/synctex/forward" && method === "GET") {
       const stDoc = getSyncTexDoc();
       if (!stDoc) {
         sendJson(req, res, 200, { box: null });
@@ -420,6 +514,85 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         return;
       }
       sendJson(req, res, 200, { box: forwardSearch(stDoc, file, line) });
+      return;
+    }
+
+    if (serverMode === "latex" && cleanPath === "/api/latex/events" && method === "GET") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      });
+      res.write(": connected\n\n");
+      sseClients.add(res);
+      req.on("close", () => {
+        sseClients.delete(res);
+      });
+      return;
+    }
+
+    if (serverMode === "latex" && cleanPath === "/api/latex/compile" && method === "POST") {
+      const result = await triggerLatexCompile();
+      sendJson(req, res, 200, result);
+      return;
+    }
+
+    if (serverMode === "latex" && cleanPath === "/api/latex/source") {
+      if (method === "GET") {
+        const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
+        const file = qs.get("file") ?? "";
+        const line = Number(qs.get("line") ?? "1");
+        const radius = Number(qs.get("radius") ?? "5");
+        if (!file || !Number.isFinite(line)) {
+          sendText(res, 400, "Missing file or line");
+          return;
+        }
+        try {
+          sendJson(req, res, 200, readTexWindow(rootDir, file, line, radius));
+        } catch (err) {
+          sendText(res, 400, (err as Error).message);
+        }
+        return;
+      }
+      if (method === "POST") {
+        const parsed = await readJsonBody(req);
+        if (!parsed.ok) {
+          sendText(res, parsed.code, parsed.error);
+          return;
+        }
+        const b = (parsed.data && typeof parsed.data === "object" ? parsed.data : {}) as Record<string, unknown>;
+        const file = typeof b.file === "string" ? b.file : "";
+        const startLine = Number(b.startLine ?? 0);
+        const endLine = Number(b.endLine ?? 0);
+        const original = typeof b.original === "string" ? b.original : "";
+        const replacement = typeof b.replacement === "string" ? b.replacement : "";
+        if (!file || !Number.isInteger(startLine) || !Number.isInteger(endLine)) {
+          sendText(res, 400, "Invalid LaTeX edit payload");
+          return;
+        }
+        try {
+          const editRes = await enqueueWrite(async () => {
+            suppressWatchUntil = Date.now() + 2000;
+            const applied = applyTexWindowEdit(rootDir, file, startLine, endLine, original, replacement);
+            const compiled = await triggerLatexCompile();
+            if (enableHistory) {
+              captureRevision({
+                rootDir,
+                stateDir: statePaths.stateDir,
+                author: "human",
+                trigger: "autosave",
+                pdfPath: activePdfPath ?? undefined,
+              });
+            }
+            return { ok: true, applied, compiled };
+          });
+          sendJson(req, res, 200, editRes);
+        } catch (err) {
+          sendText(res, 409, (err as Error).message);
+        }
+        return;
+      }
+      sendText(res, 405, "Method Not Allowed");
       return;
     }
 
@@ -611,15 +784,20 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         const includeAnnotations = Boolean(bodyObj.includeAnnotations);
         const files = Array.isArray(bodyObj.files) ? bodyObj.files.map(String) : undefined;
         try {
-          const result = await enqueueWrite(() => {
-            suppressWatchUntil = Date.now() + 1500;
-            return restoreRevision({
+          const result = await enqueueWrite(async () => {
+            suppressWatchUntil = Date.now() + 2000;
+            const restored = restoreRevision({
               rootDir,
               stateDir: statePaths.stateDir,
               revId,
               includeAnnotations,
               files,
+              pdfPath: activePdfPath ?? undefined,
             });
+            if (serverMode === "latex" && texEntry) {
+              await triggerLatexCompile();
+            }
+            return restored;
           });
           sendJson(req, res, 200, { ok: true, ...result });
         } catch (err) {
@@ -705,7 +883,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       return;
     }
 
-    if (serverMode === "pdf" && (cleanPath === "/" || cleanPath === "/index.html")) {
+    if (isPdfLike && (cleanPath === "/" || cleanPath === "/index.html")) {
       const viewerPath = join(clientDir, "pdf-studio.html");
       if (!existsSync(viewerPath)) {
         sendText(res, 404, "Missing PDF studio viewer");
@@ -792,6 +970,12 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
           fsWatcher.close();
           fsWatcher = null;
         }
+        for (const client of sseClients) {
+          try {
+            client.end();
+          } catch {}
+        }
+        sseClients.clear();
         server.close((err) => (err ? rejectClose(err) : resolveClose()));
       }),
   };

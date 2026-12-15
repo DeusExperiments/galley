@@ -65,6 +65,16 @@ export interface InsertedParagraph {
   [key: string]: unknown;
 }
 
+export interface TexPatch {
+  id: string;
+  file: string;
+  startLine: number;
+  endLine: number;
+  original: string;
+  replacement: string;
+  createdAt?: number;
+}
+
 export interface DraftState {
   version: number;
   updatedAt: number;
@@ -74,6 +84,7 @@ export interface DraftState {
   blocks: Record<string, BlockOp>;
   inserts: InsertedParagraph[];
   snapshotParagraphs: string[];
+  texPatches?: TexPatch[];
 }
 
 export interface ClaimEntry {
@@ -202,4 +213,24 @@ export interface SyncTexBox {
   height: number;
   file: string;
   line: number;
+}
+
+export interface LatexCompileResult {
+  ok: boolean;
+  engine: string;
+  pdfPath: string | null;
+  synctexPath: string | null;
+  durationMs: number;
+  errors: string[];
+  warnings: string[];
+  errorSummary: string;
+  logPath: string | null;
+}
+
+export interface LatexBakeResult {
+  sourceDir: string;
+  outDir: string;
+  texEntry: string;
+  appliedPatches: number;
+  compiledPdfPath: string | null;
 }
