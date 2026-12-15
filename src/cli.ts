@@ -20,8 +20,8 @@ Usage:
   galley init <dir> [--title "..."] [--force]
       Scaffold a starter article with editorial theme, SVG figure, and claim ledger.
 
-  galley serve [dir] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--no-inject]
-      Start the loopback review & WYSIWYG studio server with live JSON + Markdown sync.
+  galley serve [dir|file.pdf] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--no-inject]
+      Start the loopback review & WYSIWYG studio server (HTML or PDF + SyncTeX) with live JSON + Markdown sync.
 
   galley bake [dir] [--out dist] [--state-dir .galley] [--no-md]
       Apply .galley/draft.json edits into clean zero-chrome static HTML (+ synced index.md).
@@ -47,7 +47,7 @@ function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
   const booleans = new Set<string>();
-  const valueFlags = new Set(["--title", "--port", "--host", "--state-dir", "--out", "--forbid", "--label", "--file"]);
+  const valueFlags = new Set(["--title", "--port", "--host", "--state-dir", "--out", "--forbid", "--label", "--file", "--pdf"]);
 
   let i = 0;
   while (i < argv.length) {
@@ -125,6 +125,7 @@ export async function runCli(argv: string[]): Promise<number> {
       port,
       stateDir: getFlag(parsed, "--state-dir") ?? ".galley",
       injectStudio: !parsed.booleans.has("--no-inject"),
+      pdfFile: getFlag(parsed, "--pdf"),
     });
 
     const shutdown = async () => {

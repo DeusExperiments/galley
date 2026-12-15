@@ -95,6 +95,9 @@ export function sortAnnotations(items: Annotation[]): Annotation[] {
     const pa = Number(a.paraNum ?? 0) || 0;
     const pb = Number(b.paraNum ?? 0) || 0;
     if (pa !== pb) return pa - pb;
+    const pga = Number(a.page ?? 0) || 0;
+    const pgb = Number(b.page ?? 0) || 0;
+    if (pga !== pgb) return pga - pgb;
     const ca = Number(a.createdAt ?? 0) || 0;
     const cb = Number(b.createdAt ?? 0) || 0;
     return ca - cb;
@@ -178,12 +181,22 @@ export function formatAnnotationsMarkdown(items: Annotation[]): string {
   for (const item of ordered) {
     const pnum = item.paraNum ? Number(item.paraNum) : 0;
     const paraEnd = item.paraEnd ? Number(item.paraEnd) : 0;
+    const pageNum = item.page ? Number(item.page) : 0;
+    const pageEnd = item.pageEnd ? Number(item.pageEnd) : 0;
+    const texRef =
+      item.texFile && item.texLine
+        ? ` · \`${String(item.texFile)}:${Number(item.texLine)}${item.texEndLine && Number(item.texEndLine) > Number(item.texLine) ? `-${Number(item.texEndLine)}` : ""}\``
+        : "";
     const tag =
       pnum && paraEnd > pnum
         ? `**¶${pnum}–¶${paraEnd}**`
         : pnum
           ? `**¶${pnum}**`
-          : "**Selection**";
+          : pageNum && pageEnd > pageNum
+            ? `**p.${pageNum}–p.${pageEnd}${texRef}**`
+            : pageNum
+              ? `**p.${pageNum}${texRef}**`
+              : "**Selection**";
     const quote = String(item.quote ?? "").replace(/\s+/g, " ").trim();
     const note = String(item.note ?? "").trim();
     if (item.kind === "edit") {
@@ -191,6 +204,10 @@ export function formatAnnotationsMarkdown(items: Annotation[]): string {
       lines.push(`- ${tag} (inline edit)`);
       lines.push(`  - Original: "${quote}"`);
       lines.push(`  - Replacement: "${repl}"`);
+      if (note) lines.push(`  - Comment: ${note}`);
+    } else if (item.kind === "region" && !quote) {
+      const color = String(item.color ?? "teal");
+      lines.push(`- ${tag} (${color}, region)`);
       if (note) lines.push(`  - Comment: ${note}`);
     } else {
       const color = String(item.color ?? "yellow");

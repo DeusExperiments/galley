@@ -1,6 +1,7 @@
-import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { dirname, extname, join, normalize, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   captureRevision,
@@ -13,6 +14,13 @@ import {
   readRevisionFile,
   restoreRevision,
 } from "./history.js";
+import {
+  findSyncTexForPdf,
+  forwardSearch,
+  inverseSearch,
+  parseSyncTexFile,
+  type SyncTexDocument,
+} from "./latex/synctex.js";
 import {
   loadAnnotations,
   loadDraft,
@@ -44,6 +52,7 @@ const MIME_TYPES: Record<string, string> = {
   ".gif": "image/gif",
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
+  ".pdf": "application/pdf",
   ".md": "text/markdown; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
 };
@@ -56,6 +65,8 @@ export interface ServeOptions {
   injectStudio?: boolean;
   enableHistory?: boolean;
   watchExternal?: boolean;
+  pdfFile?: string;
+  mode?: "auto" | "html" | "pdf" | "latex";
   quiet?: boolean;
 }
 
@@ -70,6 +81,82 @@ export interface RunningServer {
 function getClientAssetDir(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   return resolve(here, "client");
+}
+
+function getPdfJsRoot(): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    return dirname(req.resolve("pdfjs-dist/package.json"));
+  } catch {
+    return null;
+  }
+}
+
+function resolveServeTarget(opts: ServeOptions): {
+  mode: "html" | "pdf";
+  rootDir: string;
+  pdfPath: string | null;
+} {
+  const target = resolve(opts.articleDir);
+  if (opts.pdfFile) {
+    const pdfPath = resolve(opts.pdfFile);
+    const rootDir = existsSync(target) && statSync(target).isDirectory() ? target : dirname(pdfPath);
+    return { mode: "pdf", rootDir, pdfPath };
+  }
+  if (existsSync(target) && statSync(target).isFile() && extname(target).toLowerCase() === ".pdf") {
+    return { mode: "pdf", rootDir: dirname(target), pdfPath: target };
+  }
+  if (opts.mode === "html") {
+    return { mode: "html", rootDir: target, pdfPath: null };
+  }
+  if (existsSync(target) && statSync(target).isDirectory() && !existsSync(join(target, "index.html"))) {
+    const pdfs = readdirSync(target)
+      .filter((f) => extname(f).toLowerCase() === ".pdf")
+      .sort();
+    if (pdfs.length === 1 || opts.mode === "pdf") {
+      if (pdfs.length > 0) {
+        return { mode: "pdf", rootDir: target, pdfPath: join(target, pdfs[0]) };
+      }
+    }
+  }
+  return { mode: "html", rootDir: target, pdfPath: null };
+}
+
+function sendPdfWithRange(req: IncomingMessage, res: ServerResponse, pdfPath: string, headOnly: boolean): void {
+  if (!existsSync(pdfPath)) {
+    sendText(res, 404, "PDF file not found");
+    return;
+  }
+  const buf = readFileSync(pdfPath);
+  const total = buf.length;
+  const range = req.headers.range;
+  if (range && range.startsWith("bytes=")) {
+    const [startStr, endStr] = range.slice(6).split("-");
+    const start = startStr ? Number(startStr) : 0;
+    const end = endStr ? Math.min(Number(endStr), total - 1) : total - 1;
+    if (Number.isNaN(start) || Number.isNaN(end) || start > end || start < 0 || end >= total) {
+      res.writeHead(416, { "Content-Range": `bytes */${total}` });
+      res.end();
+      return;
+    }
+    const chunk = buf.subarray(start, end + 1);
+    res.writeHead(206, {
+      "Content-Type": "application/pdf",
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${start}-${end}/${total}`,
+      "Content-Length": String(chunk.length),
+      "Cache-Control": "no-cache, no-store, must-revalidate",
+    });
+    res.end(headOnly ? undefined : chunk);
+    return;
+  }
+  res.writeHead(200, {
+    "Content-Type": "application/pdf",
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(total),
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+  });
+  res.end(headOnly ? undefined : buf);
 }
 
 function corsHeaders(req: IncomingMessage): Record<string, string> {
@@ -149,7 +236,10 @@ export function injectStudioAssets(html: string): string {
 }
 
 export async function startServer(opts: ServeOptions): Promise<RunningServer> {
-  const rootDir = resolve(opts.articleDir);
+  const resolvedTarget = resolveServeTarget(opts);
+  const rootDir = resolvedTarget.rootDir;
+  const serverMode = resolvedTarget.mode;
+  const activePdfPath = resolvedTarget.pdfPath;
   const host = opts.host ?? "127.0.0.1";
   const port = opts.port ?? 8766;
   const injectStudio = opts.injectStudio ?? true;
@@ -157,6 +247,29 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const watchExternal = opts.watchExternal ?? true;
   const statePaths = resolveStatePaths(rootDir, opts.stateDir ?? ".galley");
   const clientDir = getClientAssetDir();
+  const pdfJsRoot = getPdfJsRoot();
+
+  let cachedSyncTexPath: string | null = null;
+  let cachedSyncTexMtime = -1;
+  let cachedSyncTexDoc: SyncTexDocument | null = null;
+
+  const getSyncTexDoc = (): SyncTexDocument | null => {
+    if (!activePdfPath) return null;
+    const stPath = findSyncTexForPdf(activePdfPath);
+    if (!stPath || !existsSync(stPath)) {
+      cachedSyncTexPath = null;
+      cachedSyncTexMtime = -1;
+      cachedSyncTexDoc = null;
+      return null;
+    }
+    const mtime = statSync(stPath).mtimeMs;
+    if (stPath !== cachedSyncTexPath || mtime !== cachedSyncTexMtime) {
+      cachedSyncTexPath = stPath;
+      cachedSyncTexMtime = mtime;
+      cachedSyncTexDoc = parseSyncTexFile(stPath, rootDir);
+    }
+    return cachedSyncTexDoc;
+  };
 
   let writeQueue: Promise<void> = Promise.resolve();
   const enqueueWrite = <T>(fn: () => T): Promise<T> => {
@@ -256,9 +369,57 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       sendJson(req, res, 200, {
         ok: true,
         tool: "galley",
+        mode: serverMode,
         articleDir: rootDir,
         stateDir: statePaths.stateDir,
       });
+      return;
+    }
+
+    if (serverMode === "pdf" && cleanPath === "/api/pdf/info" && method === "GET") {
+      const stDoc = getSyncTexDoc();
+      sendJson(req, res, 200, {
+        mode: "pdf",
+        title: activePdfPath ? basename(activePdfPath) : "PDF Proof",
+        pdfName: activePdfPath ? basename(activePdfPath) : null,
+        hasSyncTex: Boolean(stDoc),
+        texEntry: null,
+      });
+      return;
+    }
+
+    if (serverMode === "pdf" && cleanPath === "/api/synctex/inverse" && method === "GET") {
+      const stDoc = getSyncTexDoc();
+      if (!stDoc) {
+        sendJson(req, res, 200, { location: null });
+        return;
+      }
+      const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
+      const page = Number(qs.get("page") ?? "0");
+      const x = Number(qs.get("x") ?? "0");
+      const y = Number(qs.get("y") ?? "0");
+      if (!Number.isFinite(page) || page <= 0 || !Number.isFinite(x) || !Number.isFinite(y)) {
+        sendText(res, 400, "Invalid synctex coordinates");
+        return;
+      }
+      sendJson(req, res, 200, { location: inverseSearch(stDoc, page, x, y) });
+      return;
+    }
+
+    if (serverMode === "pdf" && cleanPath === "/api/synctex/forward" && method === "GET") {
+      const stDoc = getSyncTexDoc();
+      if (!stDoc) {
+        sendJson(req, res, 200, { box: null });
+        return;
+      }
+      const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
+      const file = qs.get("file") ?? "";
+      const line = Number(qs.get("line") ?? "0");
+      if (!file || !Number.isFinite(line) || line <= 0) {
+        sendText(res, 400, "Invalid synctex file/line");
+        return;
+      }
+      sendJson(req, res, 200, { box: forwardSearch(stDoc, file, line) });
       return;
     }
 
@@ -471,10 +632,56 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       return;
     }
 
+    if (cleanPath === "/__galley/document.pdf" && (method === "GET" || method === "HEAD")) {
+      if (!activePdfPath) {
+        sendText(res, 404, "No PDF active");
+        return;
+      }
+      sendPdfWithRange(req, res, activePdfPath, method === "HEAD");
+      return;
+    }
+
+    if (cleanPath.startsWith("/__galley/pdfjs/") && method === "GET") {
+      if (!pdfJsRoot) {
+        sendText(res, 404, "pdfjs-dist not installed");
+        return;
+      }
+      const name = cleanPath.slice("/__galley/pdfjs/".length);
+      const map: Record<string, string> = {
+        "pdf.min.mjs": join(pdfJsRoot, "build", "pdf.min.mjs"),
+        "pdf.worker.min.mjs": join(pdfJsRoot, "build", "pdf.worker.min.mjs"),
+        "pdf_viewer.css": join(pdfJsRoot, "web", "pdf_viewer.css"),
+      };
+      const filePath = map[name];
+      if (!filePath || !existsSync(filePath)) {
+        sendText(res, 404, "Not Found");
+        return;
+      }
+      const buf = readFileSync(filePath);
+      res.writeHead(200, {
+        "Content-Type": MIME_TYPES[extname(name)] ?? "application/octet-stream",
+        "Cache-Control": "public, max-age=3600",
+        "Content-Length": String(buf.length),
+      });
+      res.end(buf);
+      return;
+    }
+
     // Serve injected Galley assets
     if (cleanPath.startsWith("/__galley/") && method === "GET") {
       const name = cleanPath.slice("/__galley/".length);
-      if (!["studio.js", "studio.css", "editorial.css", "reader.js", "history.js", "history.css"].includes(name)) {
+      if (
+        ![
+          "studio.js",
+          "studio.css",
+          "editorial.css",
+          "reader.js",
+          "history.js",
+          "history.css",
+          "pdf-studio.js",
+          "pdf-studio.css",
+        ].includes(name)
+      ) {
         sendText(res, 404, "Not Found");
         return;
       }
@@ -495,6 +702,22 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
 
     if (method !== "GET" && method !== "HEAD") {
       sendText(res, 405, "Method Not Allowed");
+      return;
+    }
+
+    if (serverMode === "pdf" && (cleanPath === "/" || cleanPath === "/index.html")) {
+      const viewerPath = join(clientDir, "pdf-studio.html");
+      if (!existsSync(viewerPath)) {
+        sendText(res, 404, "Missing PDF studio viewer");
+        return;
+      }
+      const body = readFileSync(viewerPath);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Content-Length": String(body.length),
+      });
+      res.end(method === "HEAD" ? undefined : body);
       return;
     }
 

@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Galley PDF Proof Studio</title>
+  <link rel="stylesheet" href="/__galley/pdfjs/pdf_viewer.css">
+  <link rel="stylesheet" href="/__galley/history.css">
+  <link rel="stylesheet" href="/__galley/pdf-studio.css">
+</head>
+<body data-galley-pdf-studio="1">
+  <header class="pdf-topbar">
+    <div class="pdf-brand">
+      <span class="pdf-brand-dot"></span>
+      <span class="pdf-title" id="pdf-doc-title">Galley PDF Studio</span>
+      <span class="pdf-mode-pill" id="pdf-mode-pill">PDF</span>
+      <span class="pdf-synctex-pill" id="pdf-synctex-pill" hidden>SyncTeX</span>
+    </div>
+    <div class="pdf-controls">
+      <button type="button" class="pdf-btn" id="pdf-prev-page" title="Previous page">‹</button>
+      <span class="pdf-page-indicator"><span id="pdf-cur-page">1</span> / <span id="pdf-total-pages">–</span></span>
+      <button type="button" class="pdf-btn" id="pdf-next-page" title="Next page">›</button>
+      <span class="pdf-sep"></span>
+      <button type="button" class="pdf-btn" id="pdf-zoom-out" title="Zoom out">−</button>
+      <span class="pdf-zoom-indicator" id="pdf-zoom-val">125%</span>
+      <button type="button" class="pdf-btn" id="pdf-zoom-in" title="Zoom in">+</button>
+      <span class="pdf-sep"></span>
+      <button type="button" class="pdf-btn" id="pdf-box-toggle" title="Draw box annotation on figures or equations (or hold Shift + drag)">Box</button>
+      <button type="button" class="pdf-btn" id="pdf-rebuild-btn" hidden>Rebuild</button>
+      <button type="button" class="pdf-btn" id="pdf-history-btn">History</button>
+      <button type="button" class="pdf-btn primary" id="pdf-notes-btn">Notes (0) · Synced</button>
+    </div>
+  </header>
+
+  <div class="pdf-build-banner" id="pdf-build-banner" hidden></div>
+
+  <div class="pdf-workspace">
+    <aside class="pdf-outline-rail" id="pdf-outline-rail" aria-label="Document outline and pages">
+      <div class="pdf-rail-section-title">Contents</div>
+      <ul class="pdf-outline-list" id="pdf-outline-list"></ul>
+      <div class="pdf-rail-section-title">Pages</div>
+      <div class="pdf-page-grid" id="pdf-page-grid"></div>
+      <div class="pdf-rail-hint">
+        Select text and right-click to annotate or propose edits. Hold <strong>Shift</strong> and drag (or click <strong>Box</strong>) to annotate figures and equations.
+      </div>
+    </aside>
+    <main class="pdf-viewer-scroll" id="pdf-viewer-scroll">
+      <div class="pdf-pages-host" id="pdf-pages-host">
+        <div class="pdf-loading" id="pdf-loading">Loading PDF document...</div>
+      </div>
+    </main>
+  </div>
+
+  <aside class="pdf-drawer" id="pdf-drawer" aria-label="Annotations drawer">
+    <div class="pdf-drawer-head">
+      <div class="pdf-drawer-title" id="pdf-drawer-title">Annotations (0) · Live Disk Sync</div>
+      <button type="button" class="pdf-btn" id="pdf-drawer-close">Close</button>
+    </div>
+    <div class="pdf-drawer-bar">
+      <button type="button" class="pdf-btn primary" id="pdf-copy-md">Copy Markdown</button>
+      <button type="button" class="pdf-btn" id="pdf-export-json">Export JSON</button>
+      <button type="button" class="pdf-btn danger" id="pdf-clear-all">Clear all</button>
+    </div>
+    <div class="pdf-drawer-list" id="pdf-drawer-list"></div>
+  </aside>
+
+  <div class="pdf-toast" id="pdf-toast"></div>
+
+  <script src="/__galley/history.js" defer></script>
+  <script type="module" src="/__galley/pdf-studio.js"></script>
+</body>
+</html>

@@ -1,8 +1,16 @@
 export interface Annotation {
   id: string;
-  kind?: "highlight" | "edit";
+  kind?: "highlight" | "edit" | "region";
+  targetKind?: "html" | "pdf" | "latex";
   paraNum?: number | null;
   paraEnd?: number | null;
+  page?: number | null;
+  pageEnd?: number | null;
+  rects?: Array<[number, number, number, number]>;
+  region?: [number, number, number, number];
+  texFile?: string;
+  texLine?: number;
+  texEndLine?: number;
   quote?: string;
   replacement?: string;
   note?: string;
@@ -172,4 +180,26 @@ export interface RevisionDiff {
     wordsAdded: number;
     wordsRemoved: number;
   };
+}
+
+export interface SyncTexLocation {
+  file: string;
+  absFile: string;
+  line: number;
+  column: number;
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SyncTexBox {
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  file: string;
+  line: number;
 }
