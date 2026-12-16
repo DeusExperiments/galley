@@ -21,6 +21,8 @@ const drawer = document.getElementById("pdf-drawer");
 const drawerTitle = document.getElementById("pdf-drawer-title");
 const drawerList = document.getElementById("pdf-drawer-list");
 const toastEl = document.getElementById("pdf-toast");
+const project = document.querySelector("script[data-galley-project]").dataset.galleyProject;
+const headers = { "Content-Type": "application/json", "X-Galley-Project": project };
 
 const readingPosition = 0.3;
 let pdfDoc = null;
@@ -77,26 +79,43 @@ async function copyText(txt) {
   return false;
 }
 
-async function syncAnnotations(method = "PUT") {
-  const res = await fetch("/api/annotations", {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ annotations }),
-  });
-  if (res.ok) {
-    const data = await res.json();
-    annotations = data.annotations || annotations;
+let saving = false;
+async function saveReview(url, body, method = "POST") {
+  if (saving) return showToast("A save is in progress. Try again in a moment.");
+  saving = true;
+  try {
+    const res = await fetch(url, { method, headers, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error(await res.text());
+    return await res.json();
+  } catch (err) {
+    notesBtn.textContent = "Notes · Save failed";
+    drawerTitle.textContent = "Annotations · Save failed";
+    showToast(`Could not save: ${err.message}`);
+  } finally {
+    saving = false;
   }
+}
+
+async function syncAnnotations(next) {
+  const data = await saveReview("/api/annotations", { annotations: next }, "PUT");
+  if (!data) return false;
+  annotations = data.annotations;
   updateNotesUi();
   await renderAllAnnotationOverlays();
+  return true;
 }
 
 async function loadState() {
   const [infoRes, annRes, draftRes] = await Promise.all([
-    fetch("/api/pdf/info"),
-    fetch("/api/annotations"),
-    fetch("/api/draft"),
+    fetch("/api/pdf/info", { headers }),
+    fetch("/api/annotations", { headers }),
+    fetch("/api/draft", { headers }),
   ]);
+  if ([infoRes, annRes, draftRes].some((res) => res.status === 409)) {
+    buildBanner.hidden = false;
+    buildBanner.textContent = "The active Galley project changed. Reload before editing.";
+    return false;
+  }
   if (infoRes.ok) docInfo = await infoRes.json();
   if (annRes.ok) {
     const d = await annRes.json();
@@ -112,6 +131,7 @@ async function loadState() {
   synctexPillEl.hidden = !docInfo.hasSyncTex;
   rebuildBtn.hidden = docInfo.mode !== "latex";
   updateNotesUi();
+  return true;
 }
 
 function updateNotesUi() {
@@ -197,8 +217,7 @@ function renderDrawer() {
     }
     card.querySelector(".jump-btn").addEventListener("click", () => jumpToAnnotation(ann));
     card.querySelector(".del-btn").addEventListener("click", async () => {
-      annotations = annotations.filter((a) => a.id !== ann.id);
-      await syncAnnotations("PUT");
+      if (!await syncAnnotations(annotations.filter((a) => a.id !== ann.id))) return;
       showToast("Removed annotation");
     });
     drawerList.appendChild(card);
@@ -213,7 +232,7 @@ async function resolveSyncTexInverse(pageNum, normX, normY) {
   const yPt = normY * pv.baseHeight;
   try {
     const res = await fetch(
-      `/api/synctex/inverse?page=${pageNum}&x=${xPt.toFixed(2)}&y=${yPt.toFixed(2)}`,
+      `/api/synctex/inverse?page=${pageNum}&x=${xPt.toFixed(2)}&y=${yPt.toFixed(2)}`, { headers },
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -227,7 +246,7 @@ async function resolveSyncTexForward(file, line) {
   if (!docInfo.hasSyncTex || !file || !line) return null;
   try {
     const res = await fetch(
-      `/api/synctex/forward?file=${encodeURIComponent(file)}&line=${encodeURIComponent(line)}`,
+      `/api/synctex/forward?file=${encodeURIComponent(file)}&line=${encodeURIComponent(line)}`, { headers },
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -411,11 +430,9 @@ function openComposer(draftAnn, x, y) {
       ...(isEdit ? { replacement: replTa.value.trim() } : {}),
       createdAt: draftAnn.createdAt || Date.now(),
     };
-    const idx = annotations.findIndex((a) => a.id === ann.id);
-    if (idx >= 0) annotations[idx] = ann;
-    else annotations.push(ann);
-    closePopup();
-    await syncAnnotations("PUT");
+    const next = draftAnn.id ? annotations.map((a) => a.id === ann.id ? ann : a) : [...annotations, ann];
+    if (!await syncAnnotations(next)) return;
+    if (activePopup === pop) closePopup();
     showToast(`Saved on ${formatTag(ann)}`);
   });
 
@@ -462,9 +479,8 @@ function openViewer(ann, x, y) {
     editTexBtn.addEventListener("click", () => openTexSourceEditor(ann.texFile, ann.texLine, x, y));
   }
   pop.querySelector(".del-btn").addEventListener("click", async () => {
-    annotations = annotations.filter((a) => a.id !== ann.id);
-    closePopup();
-    await syncAnnotations("PUT");
+    if (!await syncAnnotations(annotations.filter((a) => a.id !== ann.id))) return;
+    if (activePopup === pop) closePopup();
     showToast("Deleted annotation");
   });
   pop.querySelector(".edit-btn").addEventListener("click", () => openComposer(ann, x, y));
@@ -478,7 +494,7 @@ function openViewer(ann, x, y) {
 async function openTexSourceEditor(texFile, texLine, x, y) {
   closePopup();
   const res = await fetch(
-    `/api/latex/source?file=${encodeURIComponent(texFile)}&line=${encodeURIComponent(texLine)}&radius=5`,
+    `/api/latex/source?file=${encodeURIComponent(texFile)}&line=${encodeURIComponent(texLine)}&radius=5`, { headers },
   );
   if (!res.ok) {
     showToast("Could not load LaTeX source");
@@ -516,38 +532,25 @@ async function openTexSourceEditor(texFile, texLine, x, y) {
       createdAt: Date.now(),
     };
     const nextPatches = [...(Array.isArray(draftState?.texPatches) ? draftState.texPatches : []), patch];
-    const r = await fetch("/api/draft", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ draft: { updatedAt: Date.now(), texPatches: nextPatches } }),
-    });
-    if (r.ok) {
-      const d = await r.json();
-      draftState = d.draft;
-      updateNotesUi();
-      showToast(`Queued TeX edit for ${src.file}:${src.startLine}`);
-    }
-    closePopup();
+    const data = await saveReview("/api/draft", { draft: { updatedAt: Date.now(), texPatches: nextPatches } });
+    if (!data) return;
+    draftState = data.draft;
+    updateNotesUi();
+    showToast(`Queued TeX edit for ${src.file}:${src.startLine}`);
+    if (activePopup === pop) closePopup();
   });
 
   pop.querySelector(".apply-rebuild-btn").addEventListener("click", async () => {
-    const r = await fetch("/api/latex/source", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        file: src.file,
-        startLine: src.startLine,
-        endLine: src.endLine,
-        original: src.snippet,
-        replacement: ta.value,
-      }),
+    const data = await saveReview("/api/latex/source", {
+      file: src.file,
+      startLine: src.startLine,
+      endLine: src.endLine,
+      original: src.snippet,
+      replacement: ta.value,
     });
-    closePopup();
-    if (r.ok) {
-      showToast(`Updated ${src.file} — rebuilding PDF...`);
-    } else {
-      showToast(`Edit failed: ${await r.text()}`);
-    }
+    if (!data) return;
+    if (activePopup === pop) closePopup();
+    showToast(`Updated ${src.file} — rebuilding PDF...`);
   });
 
   document.body.appendChild(pop);
@@ -683,17 +686,18 @@ async function openContextMenu(selInfo, x, y) {
     texBtn.addEventListener("click", () => openTexSourceEditor(syncLoc.file, syncLoc.line, x, y));
   }
   menu.querySelector(".act-hl").addEventListener("click", async () => {
-    annotations.push({
+    if (!await syncAnnotations([...annotations, {
       ...baseAnn,
       id: `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       kind: "highlight",
       color: "yellow",
       note: "",
       createdAt: Date.now(),
-    });
-    closePopup();
-    window.getSelection()?.removeAllRanges();
-    await syncAnnotations("PUT");
+    }])) return;
+    if (activePopup === menu) {
+      closePopup();
+      window.getSelection()?.removeAllRanges();
+    }
     showToast(`Highlighted on ${formatTag(baseAnn)}`);
   });
   menu.querySelector(".act-copy").addEventListener("click", async () => {
@@ -956,7 +960,7 @@ function zoom(delta) {
 
 async function renderPdf() {
   const id = ++renderId;
-  const doc = await pdfjsLib.getDocument(`/__galley/document.pdf?t=${Date.now()}`).promise;
+  const doc = await pdfjsLib.getDocument({ url: `/__galley/document.pdf?t=${Date.now()}`, httpHeaders: headers }).promise;
   const pages = await Promise.all(Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1)));
   const outline = await doc.getOutline();
   if (id !== renderId) return doc.destroy();
@@ -1042,7 +1046,7 @@ async function renderPdf() {
 
 function connectLatexEvents() {
   if (docInfo.mode !== "latex") return;
-  const es = new EventSource("/api/latex/events");
+  const es = new EventSource(`/api/latex/events?project=${project}`);
   es.addEventListener("compiled", async (ev) => {
     const info = JSON.parse(ev.data || "{}");
     if (info.ok) {
@@ -1093,14 +1097,13 @@ document.getElementById("pdf-export-json").addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 document.getElementById("pdf-clear-all").addEventListener("click", async () => {
-  annotations = [];
-  await syncAnnotations("PUT");
-  showToast("Cleared annotations");
+  if (await syncAnnotations([])) showToast("Cleared annotations");
 });
 rebuildBtn.addEventListener("click", async () => {
   rebuildBtn.disabled = true;
   try {
-    const res = await fetch("/api/latex/compile", { method: "POST" });
+    const res = await fetch("/api/latex/compile", { method: "POST", headers });
+    if (!res.ok) return showToast(await res.text());
     const data = await res.json();
     if (!data.ok) {
       buildBanner.hidden = false;
@@ -1133,7 +1136,7 @@ document.addEventListener("keydown", (ev) => {
 });
 
 (async () => {
-  await loadState();
+  if (!await loadState()) return;
   await renderPdf();
   connectLatexEvents();
 })();

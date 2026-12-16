@@ -158,9 +158,12 @@
     const main = getArticleMain();
     if (!main) return;
 
-    const STORAGE_KEY = "galley_annotations_v1:" + window.location.pathname;
-    const DRAFT_STORAGE_KEY = "galley_draft_v1:" + window.location.pathname;
-    const EDIT_MODE_KEY = "galley_edit_mode_v1:" + window.location.pathname;
+    const project = document.querySelector("script[data-galley-project]")?.dataset.galleyProject;
+    const path = window.location.pathname;
+    const scope = project ? project + ":" + (path === "/index.html" ? "/" : path) : path;
+    const STORAGE_KEY = "galley_annotations_v1:" + scope;
+    const DRAFT_STORAGE_KEY = "galley_draft_v1:" + scope;
+    const EDIT_MODE_KEY = "galley_edit_mode_v1:" + scope;
     const VOICE_CFG_KEY = "galley_voice_cfg_v1";
     const BLOCK_SELECTOR = "h1, h2, p, li, td, th, figcaption, aside, .debate-voice, .ncert-graph, .math-step, .table-caption, .scale-callout";
     let blocks = [];
@@ -215,81 +218,48 @@
       }
     }
 
-    async function discoverSyncEndpoint() {
-      const bases = [];
-      if (window.location.protocol === "http:" || window.location.protocol === "https:") {
-        bases.push(window.location.origin);
-      }
-      const fallbackBase = "http://127.0.0.1:8766";
-      if (!bases.includes(fallbackBase)) bases.push(fallbackBase);
+    const reviewRequest = {
+      mode: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Galley-Project": project },
+    };
 
-      for (const base of bases) {
-        try {
-          const resp = await fetch(base + "/api/annotations", { method: "GET", cache: "no-store" });
-          if (resp.ok) {
-            const data = await resp.json();
-            if (data && Array.isArray(data.annotations)) {
-              syncEndpoint = base + "/api/annotations";
-              draftSyncEndpoint = base + "/api/draft";
-              syncReady = true;
-              let remoteDraft = null;
-              try {
-                const dr = await fetch(draftSyncEndpoint, { method: "GET", cache: "no-store" });
-                if (dr.ok) {
-                  const dj = await dr.json();
-                  if (dj && dj.draft && typeof dj.draft === "object") remoteDraft = dj.draft;
-                }
-              } catch (_) {}
-              return { annotations: data.annotations, draft: remoteDraft };
-            }
-          }
-        } catch (_) {
-          // Try next base
-        }
-      }
-      return null;
-    }
-
-    async function pushToSync(method) {
-      if (!syncEndpoint) return;
+    async function pushReview(url, data, method, keepalive = false) {
       try {
-        const resp = await fetch(syncEndpoint, {
-          method: method || "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ annotations }),
-        });
-        if (resp.ok) {
-          syncReady = true;
-          updateCounts();
-        }
+        const resp = await fetch(url, { ...reviewRequest, method, body: JSON.stringify(data), keepalive });
+        syncReady = resp.ok;
+        if (resp.status === 409) showToast(await resp.text());
       } catch (_) {
         syncReady = false;
-        updateCounts();
       }
+      updateCounts();
     }
 
-    async function pushDraftToSync(method, keepalive) {
-      if (!draftSyncEndpoint) return;
-      try {
-        const resp = await fetch(draftSyncEndpoint, {
-          method: method || "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ draft: draftState }),
-          keepalive: Boolean(keepalive),
-        });
-        if (resp.ok) {
-          syncReady = true;
-          updateCounts();
-        }
-      } catch (_) {
-        syncReady = false;
-        updateCounts();
-      }
+    function pushToSync(method) {
+      return pushReview(syncEndpoint, { annotations }, method);
+    }
+
+    function pushDraftToSync(method, keepalive) {
+      return pushReview(draftSyncEndpoint, { draft: draftState }, method, keepalive);
     }
 
     async function initDiskSync() {
-      const remote = await discoverSyncEndpoint();
-      if (!remote) return;
+      // A standalone page cannot identify the project served on another port.
+      if (!project || !/^https?:$/.test(window.location.protocol)) return;
+      const api = window.location.origin + "/api/";
+      const remote = {};
+      try {
+        for (const field of ["annotations", "draft"]) {
+          const resp = await fetch(api + field, { ...reviewRequest, cache: "no-store" });
+          if (!resp.ok) return showToast(await resp.text());
+          remote[field] = (await resp.json())[field];
+        }
+      } catch (_) {
+        return showToast("Could not load the Galley review. Edits will stay in this browser.");
+      }
+      if (!Array.isArray(remote.annotations) || !remote.draft || typeof remote.draft !== "object") return;
+      syncEndpoint = api + "annotations";
+      draftSyncEndpoint = api + "draft";
+      syncReady = true;
 
       // 1. Lossless merge of free-form draft edits FIRST so annotations restore onto live edited text
       let draftApplied = false;
