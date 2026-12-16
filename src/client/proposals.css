@@ -76,6 +76,7 @@
 #galley-proposals form { margin: 0; display: flex; align-items: stretch; gap: 8px; }
 #galley-proposals textarea { box-sizing: border-box; resize: vertical; }
 #galley-proposals .gp-request { margin-top: 8px; display: grid; gap: 6px; }
+#galley-proposals .gp-revise { color: #115e59; border-color: #0f766e; }
 #galley-proposals .gp-copy:not(:empty) { margin-top: 6px; color: #115e59; }
 #galley-proposals .gp-readonly:not(:empty) { margin-top: 10px; color: #525866; font-size: 12px; }
 #galley-proposals .gp-actions { display: flex; flex-wrap: wrap; margin-top: 10px; gap: 6px; }

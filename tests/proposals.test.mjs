@@ -92,6 +92,68 @@ describe("Galley proposals", () => {
     assert.match(cli("feedback", "--all"), /Keep the heading/);
   });
 
+  it("uses only the configured revision executable and preserves the previous version", async (t) => {
+    if (process.platform !== "linux") return t.skip("Requires the Linux stub executable");
+    const { paths, source, get, list, act, propose, restart, notes } = await review(t);
+    propose();
+    const stub = join(paths.stateDir, "local-editor");
+    writeFileSync(stub, `#!/bin/sh
+set -e
+IFS= read -r input
+printf '%s' "$input" > "$0.request"
+cat "$0.response"
+`, { mode: 0o700 });
+    const respond = original => writeFileSync(stub + ".response", JSON.stringify({
+      file: "wrong.tex", previousId: "ignore", status: "approved",
+      summary: "Rename", edits: [{ original, replacement: "Gamma" }],
+    }));
+    const { canRevise, proposals: [{ id }] } = await (await get()).json();
+    assert.equal(canRevise, false);
+    assert.ok((await act(id, "comment", "Use a different name")).ok);
+    assert.equal((await act(id, "revise")).ok, false);
+    assert.equal(existsSync(stub + ".request"), false);
+    await restart({ agent: stub });
+    const info = await (await get()).json();
+    assert.equal(info.canRevise, true);
+    assert.equal(info.agentName, "local-editor");
+    const blocked = await get("", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, action: "revise" }),
+    });
+    assert.equal(blocked.status, 403);
+    respond("No match");
+    assert.equal((await act(id, "revise")).ok, false);
+    assert.deepEqual((await list()).map(p => p.status), ["pending"]);
+    const prompt = readFileSync(stub + ".request", "utf8");
+    const input = JSON.parse(prompt);
+    assert.equal(input.passage, "Beta");
+    assert.deepEqual(input.comments, ["Use a different name"]);
+    assert.deepEqual(input.notes, [{ note: "Replace Alpha" }]);
+    assert.doesNotMatch(prompt, /Check later/);
+    respond("Beta");
+    const result = await (await act(id, "revise")).json();
+    assert.equal(result.ok, true);
+    const versions = await list();
+    const previous = versions.find(p => p.id === id);
+    const revision = versions.find(p => p.id === result.id);
+    assert.equal(previous.status, "superseded");
+    assert.deepEqual(previous.comments, ["Use a different name"]);
+    assert.equal(revision.previousId, id);
+    assert.equal(revision.file, "index.html");
+    assert.equal(revision.status, "pending");
+    assert.equal(revision.replacement, "Gamma");
+    assert.deepEqual(revision.comments, []);
+    assert.deepEqual(revision.annotationIds, ["one"]);
+    assert.equal((await act(id, "approve-and-apply")).ok, false);
+    writeFileSync(stub + ".request", "");
+    assert.equal((await act(revision.id, "revise")).ok, false);
+    assert.equal(readFileSync(stub + ".request", "utf8"), "");
+    assert.ok((await act(revision.id, "approve")).ok);
+    assert.ok((await act(revision.id, "apply")).ok);
+    assert.equal(readFileSync(stub + ".request", "utf8"), "");
+    assert.equal(readFileSync(source, "utf8"), "<main><p>Gamma</p></main>");
+    assert.ok(notes().find(n => n.id === "one").resolved);
+  });
+
   it("rejects a delayed revision after a new comment, including a reply missing its review hash", async t => {
     const { propose, list, act, cli } = await review(t);
     propose();

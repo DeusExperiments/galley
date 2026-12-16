@@ -24,9 +24,10 @@ Usage:
   galley init <dir> [--title "..."] [--force]
       Scaffold a starter article with editorial theme, SVG figure, and claim ledger.
 
-  galley serve [dir|file.pdf|file.tex] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--tex <file.tex>] [--engine <cmd>] [--no-watch] [--no-inject]
+  galley serve [dir|file.pdf|file.tex] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--tex <file.tex>] [--engine <cmd>] [--no-watch] [--no-inject] [--agent <executable>]
       Start the loopback review & WYSIWYG studio server (HTML, PDF, or live LaTeX + SyncTeX) with live JSON + Markdown sync.
       Use --adopt-review once to associate an unassigned review with its original document.
+      Optional: --agent runs a trusted revision program using JSON on stdin and stdout.
 
   galley bake [dir|file.tex] [--out dist] [--state-dir .galley] [--no-md] [--compile] [--engine <cmd>]
       Apply .galley/draft.json edits into clean zero-chrome static HTML (+ synced index.md) or clean patched LaTeX project.
@@ -74,6 +75,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     "--pdf",
     "--tex",
     "--engine",
+    "--agent",
   ]);
 
   let i = 0;
@@ -150,6 +152,7 @@ export async function runCli(argv: string[]): Promise<number> {
       articleDir: dir,
       host,
       port,
+      agent: getFlag(parsed, "--agent"),
       adoptReview: parsed.booleans.has("--adopt-review"),
       stateDir: getFlag(parsed, "--state-dir") ?? ".galley",
       injectStudio: !parsed.booleans.has("--no-inject"),

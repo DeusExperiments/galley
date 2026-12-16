@@ -16,7 +16,8 @@ import {
   restorableFiles,
   restoreRevision,
 } from "./history.js";
-import { decideProposal, matchesEntry, prepareProposal } from "./proposals.js";
+import { requestRevision } from "./agent.js";
+import { checkProposal, decideProposal, matchesEntry, prepareProposal, submitProposal } from "./proposals.js";
 import {
   applyTexWindowEdit,
   compileLatex,
@@ -79,6 +80,7 @@ const MIME_TYPES: Record<string, string> = {
 
 export interface ServeOptions {
   articleDir: string;
+  agent?: string;
   host?: string;
   port?: number;
   stateDir?: string;
@@ -276,6 +278,9 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const texEntry = serverMode === "latex" ? review.texEntry : null;
   let activePdfPath = review.pdfPath;
   const host = opts.host ?? "127.0.0.1";
+  const command = opts.agent?.includes(sep) ? resolve(opts.agent) : opts.agent;
+  const agent = host === "127.0.0.1" || host === "localhost" ? command : undefined;
+  let revising = false;
   const port = opts.port ?? 8766;
   const injectStudio = opts.injectStudio ?? true;
   const enableHistory = opts.enableHistory ?? true;
@@ -647,7 +652,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
             proposals: loadProposals(statePaths).filter(p => matchesEntry(p, review.entry, rootDir)).map(p => ({
               ...p, ...proposalReview(p, notes, statePaths, hashes, review.engine), canApply: review.canApply && !/\.pdf$/i.test(p.file),
             })),
-            canApply: review.canApply,
+            canApply: review.canApply, canRevise: Boolean(agent), agentName: agent && basename(agent),
           });
         }
         const match = cleanPath.match(/^\/api\/proposals\/([^/]+)\/(preview|diff)$/);
@@ -671,6 +676,23 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         const parsed = await readJsonBody(req);
         if (!parsed.ok) return sendText(res, parsed.code, parsed.error);
         const { id, action, comment, reviewHash } = (parsed.data ?? {}) as Record<string, unknown>;
+        if (action === "revise") {
+          if (!agent || !origin || !ALLOWED_ORIGIN_RE.test(origin)) return sendText(res, 403, "Local agent revisions are disabled for this request.");
+          if (revising) return sendText(res, 409, "A revision is already in progress.");
+          const { p, revisionHash } = find(id, reviewHash ?? null);
+          if (p.status !== "pending" || !p.comments.length) throw new Error("Add a comment to a pending version first.");
+          const notes = checkProposal(rootDir, statePaths, p);
+          revising = true;
+          try {
+            // Keep the write queue free while the agent runs, then check for concurrent edits.
+            const changes = await requestRevision(agent, p, notes);
+            const next = await enqueueWrite(() =>
+              submitProposal(rootDir, statePaths, { previousId: p.id, reviewHash: revisionHash, ...changes }));
+            return sendJson(req, res, 200, { ok: true, id: next.id });
+          } finally {
+            revising = false;
+          }
+        }
         const updated = await enqueueWrite(async () => {
           const { p, sourceHash } = find(id, reviewHash ?? null);
           const capture = () => captureRevision({

@@ -45,6 +45,7 @@
         </form>
         <div class="gp-request">
           <button class="galley-hist-action-btn gp-handoff" title="Copy the passage, linked notes and comments for another agent">Copy revision request</button>
+          <button class="galley-hist-action-btn gp-revise">Revise with agent</button>
         </div>
         <div class="gp-copy" role="status"></div>
         <div class="gp-readonly"></div>
@@ -68,6 +69,7 @@
   const priority = p => p.status === "pending" ? 2 : p.status === "approved" ? 1 : 0;
   let selected;
   let refreshId = 0;
+  let agentName;
   let busy = false;
 
   const project = document.querySelector("script[data-galley-project]")?.dataset.galleyProject;
@@ -189,6 +191,7 @@
     find(".gp-accept").hidden = !editable || needsReview || item.stale || closedNote || queuedHere;
     find(".gp-accept").textContent = approved ? "Apply" : "Approve & Apply";
     find(".gp-request").hidden = !pending || conflict;
+    find(".gp-revise").hidden = !agentName;
     find(".gp-copy").textContent = "";
     find(".gp-approve").hidden = (!pending && !needsReview) || conflict || queuedHere;
     find(".gp-approve").textContent = needsReview ? "Renew approval" : "Approve";
@@ -240,6 +243,7 @@
     trigger.textContent = "Proposals (" + count + ")";
     trigger.title = approved ? approved + " approved · awaiting application" : "Review proposals";
     if (!draw || !dialog.open) return;
+    agentName = data.canRevise && (data.agentName || "the configured agent");
     items.sort((a, b) => priority(b) - priority(a) || b.createdAt - a.createdAt);
     list.replaceChildren();
     for (const p of items) {
@@ -269,13 +273,16 @@
     const { id, file, annotationIds, linked } = selected;
     const comment = selected.status === "pending" ? input.value.trim() : "";
     if (action === "comment" && !comment) return;
-    const revising = action === "copy";
+    const revising = action === "revise" || action === "copy";
     if (revising) {
       if (!comment && !selected.comments.length) {
         error.textContent = "Add a comment describing what to change first.";
         input.focus();
         return;
       }
+      if (action === "revise" && !confirm((comment ? "Save this comment and send" : "Send") +
+          " the proposed passage, linked notes and saved comments to " + agentName +
+          " for a new version? This may use your agent allowance.")) return;
     }
     const applying = action === "apply" || action === "approve-and-apply";
     if ((applying || action === "approve") && comment) {
@@ -290,7 +297,8 @@
         " this proposal? The source and linked notes will stay unchanged.")) return;
     busy = true;
     refreshId++;
-    error.textContent = applying ? "Applying changes…" : "";
+    error.textContent = applying ? "Applying changes…" :
+      action === "revise" ? "Your agent is preparing a new version…" : "";
     dialog.setAttribute("aria-busy", "true");
     const controls = dialog.querySelectorAll(".galley-hist-rail button, textarea, .gp-close");
     controls.forEach(el => el.disabled = true);
@@ -330,12 +338,12 @@ Otherwise return only the JSON. Leave the source, drafts and notes unchanged.
         if (!window.galleyFlushReview) throw new Error("Review sync is unavailable. Reload before applying.");
         await window.galleyFlushReview();
       }
-      await post(action, comment);
+      const result = await post(action, action === "revise" ? undefined : comment);
       if (applying) return location.reload();
       if (comment) drafts.delete(id);
       input.value = "";
       error.textContent = "";
-      await refresh(id);
+      await refresh(action === "revise" ? (await result.json()).id : id);
     } catch (err) {
       error.textContent = err.message;
     } finally {
@@ -356,6 +364,7 @@ Otherwise return only the JSON. Leave the source, drafts and notes unchanged.
   find(".gp-reject").onclick = () => act("reject");
   find(".gp-approve").onclick = () => act(selected.status === "approved" ? "renew" : "approve");
   find(".gp-unapprove").onclick = () => act("unapprove");
+  find(".gp-revise").onclick = () => act("revise");
   find(".gp-handoff").onclick = () => act("copy");
   find(".gp-close").onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };

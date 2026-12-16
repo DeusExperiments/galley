@@ -94,6 +94,40 @@ identify each project by its absolute location.
    fails to build, the source stays restored. Fix the error shown in the
    viewer, then choose **Rebuild**.
 
+## Connect an agent
+
+The default workflow uses files and the CLI. No model runs when you save
+feedback, approve or apply a proposal. For one-click revisions on a trusted
+project, choose a local executable when starting Galley.
+
+```sh
+galley serve ./paper/main.tex --state-dir "$HOME/reviews/paper" --agent ./my-editor
+```
+
+**Revise with agent** asks for confirmation before sending the current
+passage and feedback. The server runs the configured program directly
+in a temporary directory on a loopback server. It reads one newline-terminated JSON object
+from standard input and writes one JSON object to standard output.
+
+Example input
+
+```json
+{"instructions":"Revise the passage…","format":".tex","passage":"We may possibly vary x.","comments":["Shorten this."],"notes":[{"quote":"possibly","note":"Redundant"}]}
+```
+
+Example output
+
+```json
+{"summary":"Removed redundancy.","edits":[{"original":"may possibly","replacement":"may"}]}
+```
+
+Each edit must match the unchanged proposal exactly once. Edits cannot overlap.
+To revise a deletion, send one edit with `"original":""`. Galley supplies the
+version ID and file and creates a pending draft. Use a wrapper if your tool
+needs arguments or uses a different format. Custom executables run with
+your permissions and may send review text to a provider. Use only programs
+you trust.
+
 ## Submit a proposal
 
 From the article directory, use the same state path as the studio.

@@ -44,7 +44,7 @@ node dist/cli.js verify ./my-article/dist
 
 ## Review proposals
 
-To review first, ask **“Propose revisions in Galley.”** Open **Proposals** to compare versions and leave comments. **Copy revision request** works with any agent that can return JSON.
+To review first, ask **“Propose revisions in Galley.”** Open **Proposals** to compare versions and leave comments. **Copy revision request** works with any agent that can return JSON. To connect a local program directly, use `galley serve ./paper/main.tex --agent ./my-editor`. [See the revision protocol](docs/agent-workflow.md#connect-an-agent).
 
 **Approve** saves your choice. **Apply** writes the approved version. **Approve & Apply** combines both steps in an editable project. Galley handles these actions locally without a model. [See the approval workflow](docs/agent-workflow.md#iterate-and-approve).
 
@@ -55,7 +55,7 @@ To review first, ask **“Propose revisions in Galley.”** Open **Proposals** t
 | Command | Description | Key Flags |
 | :--- | :--- | :--- |
 | `galley init <dir>` | Scaffolds a starter editorial article (`index.html`, `index.md`, `editorial.css`, `reader.js`, SVG figure, `claim_ledger.json`) | `--title "..."`, `--force` |
-| `galley serve [dir or file]` | Starts local review. | `--port 8766`, `--host 127.0.0.1`, `--state-dir .galley`, `--adopt-review`, `--no-inject` |
+| `galley serve [dir or file]` | Starts local review. An agent is optional. | `--port 8766`, `--host 127.0.0.1`, `--state-dir .galley`, `--adopt-review`, `--no-inject`, `--agent <executable>` |
 | `galley bake [dir or file.tex]` | Exports HTML with synced Markdown or a LaTeX project with queued edits | `--out dist`, `--state-dir .galley`, `--no-md`, `--compile`, `--engine <cmd>` |
 | `galley verify [dir]` | Runs privacy, asset, SVG geometry, duplicate-sentence, MD↔HTML parity, and claim-ledger checks | `--strict`, `--json`, `--forbid <marker>` |
 | `galley feedback [dir or file]` | Prints open annotations, draft edits and proposal feedback. Add `--all` for closed notes and proposals. | `--all`, `--state-dir .galley`, `--out <file.md>` |
