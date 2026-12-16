@@ -158,6 +158,8 @@ export interface HistoryRevision {
   trigger: HistoryTrigger;
   label?: string;
   restoredFrom?: string;
+  restoredFiles?: string[];
+  texInputs?: string[];
   summary: HistorySummary;
   files: Record<string, string>;
   pdfBlob?: string;

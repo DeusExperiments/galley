@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { SyncTexBox, SyncTexLocation } from "../types.js";
@@ -59,22 +59,59 @@ function normalizeTexPath(rawPath: string, baseDir: string, rootDir: string | nu
   return { abs, rel: basename(abs), inRoot: false };
 }
 
+// Switching engines can leave an older recorder or compressed SyncTeX file behind.
+export function latestRecording(stem: string, includeRecorder = false): string | null {
+  const extensions = [".synctex.gz", ".synctex"];
+  if (includeRecorder) extensions.unshift(".fls");
+  let latest = null;
+  let modified = -Infinity;
+  for (const ext of extensions) {
+    const file = stem + ext;
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.mtimeMs > modified) {
+      latest = file;
+      modified = stat.mtimeMs;
+    }
+  }
+  return latest;
+}
+
 export function findSyncTexForPdf(pdfPath: string): string | null {
-  const stem = pdfPath.replace(/\.pdf$/i, "");
-  const gz = `${stem}.synctex.gz`;
-  if (existsSync(gz)) return gz;
-  const plain = `${stem}.synctex`;
-  if (existsSync(plain)) return plain;
-  return null;
+  return latestRecording(pdfPath.replace(/\.pdf$/i, ""));
+}
+
+function readRecording(path: string) {
+  const raw = readFileSync(path);
+  const isGz = extname(path).toLowerCase() === ".gz" || (raw[0] === 0x1f && raw[1] === 0x8b);
+  return (isGz ? gunzipSync(raw) : raw).toString("utf8");
+}
+
+// Use the compiler's input list so separate papers in one folder stay independent.
+export function localTexInputs(rootDir: string, texEntry: string): string[] {
+  const root = realpathSync(rootDir);
+  const stem = join(root, texEntry.replace(/\.tex$/i, ""));
+  const inputs = new Set([texEntry]);
+  const add = (name: string) => {
+    const path = resolve(root, name);
+    const rel = relative(root, path).split(sep).join("/");
+    if (!/\.(tex|ltx|bib|bst|sty|cls|def|tikz|cfg|clo)$/i.test(rel) ||
+        rel.split("/").some(part => part.startsWith(".") || part === "dist" || part === "node_modules")) return;
+    if (path.startsWith(root + sep) && safeRealpath(path) === path) inputs.add(rel);
+  };
+  const recording = latestRecording(stem, true);
+  const log = recording ? readRecording(recording) : "";
+  for (const m of log.matchAll(/^(?:INPUT |Input:\d+:)(.+)$/gm)) add(m[1]);
+  const db = stem + ".fdb_latexmk";
+  if (existsSync(db)) {
+    for (const m of readFileSync(db, "utf8").matchAll(/^  "(.+\.(?:bib|bst))" /gmi)) add(m[1]);
+  }
+  return [...inputs].sort();
 }
 
 export function parseSyncTexFile(synctexPath: string, rootDir?: string): SyncTexDocument | null {
-  if (!existsSync(synctexPath)) return null;
   let text: string;
   try {
-    const raw = readFileSync(synctexPath);
-    const isGz = extname(synctexPath).toLowerCase() === ".gz" || (raw[0] === 0x1f && raw[1] === 0x8b);
-    text = (isGz ? gunzipSync(raw) : raw).toString("utf8");
+    text = readRecording(synctexPath);
   } catch {
     return null;
   }

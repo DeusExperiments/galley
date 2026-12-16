@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type {
   AddedSection,
@@ -43,22 +43,66 @@ export function emptyDraft(): DraftState {
   };
 }
 
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  if (!existsSync(filePath)) return fallback;
+function readStateJson(filePath: string, markdownPath: string, fallback: unknown): unknown {
   try {
-    return JSON.parse(readFileSync(filePath, "utf8")) as T;
-  } catch {
-    return fallback;
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(markdownPath)) return fallback;
+    if (error instanceof SyntaxError) throw new Error(`Invalid JSON in ${filePath}`);
+    throw error;
   }
 }
 
+export function isAnnotationList(data: unknown): data is Annotation[] {
+  if (!Array.isArray(data)) return false;
+  const ids = new Set<string>();
+  for (const item of data) {
+    if (typeof item?.id !== "string" || !item.id.trim() || ids.has(item.id)) return false;
+    ids.add(item.id);
+  }
+  return true;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export function isDraftInput(data: unknown): data is Partial<DraftState> {
+  if (!isRecord(data)) return false;
+  const keys = Object.keys(data);
+  const fields = emptyDraft();
+  if (keys.length && !keys.some((key) => Object.hasOwn(fields, key) || key === "texPatches")) return false;
+  if (data.version !== undefined && typeof data.version !== "number") return false;
+  if (data.updatedAt !== undefined && typeof data.updatedAt !== "number") return false;
+  if (data.meta !== undefined && !isRecord(data.meta)) return false;
+  if (data.snapshotParagraphs !== undefined && !Array.isArray(data.snapshotParagraphs)) return false;
+  for (const key of ["headings", "blocks"]) {
+    const value = data[key];
+    if (value !== undefined && (!isRecord(value) || !Object.values(value).every(isRecord))) return false;
+  }
+  for (const key of ["sections", "inserts"]) {
+    const value = data[key];
+    if (value !== undefined && (!Array.isArray(value) || !value.every((item) => typeof item?.id === "string"))) return false;
+  }
+  const patches = data.texPatches;
+  return patches === undefined || (Array.isArray(patches) && patches.every((p) =>
+    typeof p?.id === "string" && typeof p.file === "string" &&
+    Number.isInteger(p.startLine) && Number.isInteger(p.endLine) &&
+    typeof p.original === "string" && typeof p.replacement === "string"
+  ));
+}
+
 export function loadAnnotations(paths: StatePaths): Annotation[] {
-  const data = readJsonSafe<unknown>(paths.annotationsJson, []);
-  return Array.isArray(data) ? (data.filter((x) => x && typeof x === "object") as Annotation[]) : [];
+  const data = readStateJson(paths.annotationsJson, paths.annotationsMd, []);
+  if (!isAnnotationList(data)) {
+    throw new Error(`Invalid annotations in ${paths.annotationsJson}. Expected unique IDs.`);
+  }
+  return data;
 }
 
 export function loadDraft(paths: StatePaths): DraftState {
-  const raw = readJsonSafe<Partial<DraftState>>(paths.draftJson, {});
+  const raw = readStateJson(paths.draftJson, paths.draftMd, {});
+  if (!isDraftInput(raw)) throw new Error(`Invalid draft in ${paths.draftJson}`);
   return normalizeDraft(raw);
 }
 
@@ -85,11 +129,37 @@ export function normalizeDraft(raw: Partial<DraftState> | null | undefined): Dra
   };
 }
 
-export function atomicWrite(filePath: string, content: string): void {
+export function atomicWrite(filePath: string, content: string | Buffer): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, content, "utf8");
+  // A CLI update can run with a less restrictive umask than the studio.
+  const previous = statSync(filePath, { throwIfNoEntry: false });
+  writeFileSync(tmp, content, { mode: previous && (previous.mode & 0o777) });
   renameSync(tmp, filePath);
+}
+
+// Restore the previous file contents if any write fails.
+export function withRollback<T>(commit: (write: typeof atomicWrite) => T): T {
+  const previous = new Map<string, Buffer | null>();
+  try {
+    return commit((file, data) => {
+      const old = existsSync(file) ? readFileSync(file) : null;
+      atomicWrite(file, data);
+      if (!previous.has(file)) previous.set(file, old);
+    });
+  } catch (err) {
+    const failures = [];
+    for (const [file, old] of previous) {
+      try {
+        if (old) atomicWrite(file, old);
+        else unlinkSync(file);
+      } catch (cause) {
+        failures.push(cause);
+      }
+    }
+    if (failures.length) throw new AggregateError([err, ...failures], "Rollback incomplete. Check files before continuing.");
+    throw err;
+  }
 }
 
 export function sortAnnotations(items: Annotation[]): Annotation[] {
@@ -350,15 +420,15 @@ export function formatDraftMarkdown(draft: DraftState): string {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function saveAnnotations(paths: StatePaths, items: Annotation[]): void {
+export function saveAnnotations(paths: StatePaths, items: Annotation[], write = atomicWrite): void {
   const ordered = sortAnnotations(items);
-  atomicWrite(paths.annotationsJson, `${JSON.stringify(ordered, null, 2)}\n`);
-  atomicWrite(paths.annotationsMd, formatAnnotationsMarkdown(ordered));
+  write(paths.annotationsJson, `${JSON.stringify(ordered, null, 2)}\n`);
+  write(paths.annotationsMd, formatAnnotationsMarkdown(ordered));
 }
 
-export function saveDraft(paths: StatePaths, draft: DraftState): void {
-  atomicWrite(paths.draftJson, `${JSON.stringify(draft, null, 2)}\n`);
-  atomicWrite(paths.draftMd, formatDraftMarkdown(draft));
+export function saveDraft(paths: StatePaths, draft: DraftState, write = atomicWrite): void {
+  write(paths.draftJson, `${JSON.stringify(draft, null, 2)}\n`);
+  write(paths.draftMd, formatDraftMarkdown(draft));
 }
 
 export function formatFeedbackBundle(paths: StatePaths): string {

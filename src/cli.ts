@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { bakeArticle } from "./bake.js";
 import {
   captureRevision,
@@ -13,7 +13,7 @@ import { initArticle } from "./init.js";
 import { bakeLatex } from "./latex/bake.js";
 import { detectLatexEntry } from "./latex/compiler.js";
 import { verifyLatex } from "./latex/verify.js";
-import { startServer } from "./server.js";
+import { resolveServeTarget, startServer } from "./server.js";
 import { formatFeedbackBundle, resolveStatePaths } from "./state.js";
 import { verifyArticle } from "./verify.js";
 
@@ -35,7 +35,7 @@ Usage:
   galley feedback [dir] [--state-dir .galley] [--out <file.md>]
       Print or export an agent-ready Markdown bundle of annotations and draft edits.
 
-  galley history <list|save|diff|restore> [dir] [args...]
+  galley history <list|save|diff|restore> [dir|file.tex|file.pdf] [args...]
       Inspect, save named milestones, diff, or non-destructively restore document versions.
 `;
 
@@ -234,7 +234,10 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (parsed.cmd === "history") {
     const sub = parsed.positionals[0] ?? "list";
-    const dir = resolve(parsed.positionals[1] ?? ".");
+    const { rootDir: dir, texEntry, pdfPath } = resolveServeTarget({
+      articleDir: parsed.positionals[1] ?? ".", texFile: getFlag(parsed, "--tex"), pdfFile: getFlag(parsed, "--pdf"),
+    });
+    const entry = texEntry ?? basename(pdfPath ?? "index.html");
     const paths = resolveStatePaths(dir, getFlag(parsed, "--state-dir") ?? ".galley");
 
     if (sub === "list") {
@@ -259,6 +262,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const label = getFlag(parsed, "--label");
       const res = captureRevision({
         rootDir: dir,
+        entry,
         stateDir: paths.stateDir,
         author: "human",
         trigger: label ? "named" : "autosave",
@@ -288,11 +292,12 @@ export async function runCli(argv: string[]): Promise<number> {
     if (sub === "restore") {
       const revId = parsed.positionals[2];
       if (!revId) {
-        console.error("Usage: galley history restore <dir> <revId> [--with-annotations] [--file <path>]");
+        console.error("Usage: galley history restore <dir|file.tex> <revId> [--with-annotations] [--file <path>]");
         return 2;
       }
       const res = restoreRevision({
         rootDir: dir,
+        entry,
         stateDir: paths.stateDir,
         revId,
         includeAnnotations: parsed.booleans.has("--with-annotations"),
