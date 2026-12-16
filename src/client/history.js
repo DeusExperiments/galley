@@ -1,5 +1,5 @@
 (function () {
-  if (window.__galleyHistoryMounted) return;
+  if (window.__galleyHistoryMounted || new URLSearchParams(location.search).has("galley-preview")) return;
   window.__galleyHistoryMounted = true;
 
   let revisions = [];
@@ -61,7 +61,7 @@
               <button type="button" class="galley-hist-action-btn" id="gh-prev">← Older</button>
               <button type="button" class="galley-hist-action-btn" id="gh-next">Newer →</button>
               <button type="button" class="galley-hist-action-btn" id="gh-copy-md">Copy Diff MD</button>
-              <button type="button" class="galley-hist-action-btn primary" id="gh-restore">Restore Version</button>
+              <button type="button" class="galley-hist-action-btn primary" id="gh-restore" disabled>Restore Version</button>
               <button type="button" class="galley-hist-action-btn" id="gh-close">Close</button>
             </div>
           </div>
@@ -99,9 +99,17 @@
     return backdrop;
   }
 
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Galley-Project": document.querySelector("script[data-galley-project]")?.dataset.galleyProject,
+  };
+  async function apiJson(url, opts) {
+    const res = await fetch(url, { headers, ...opts });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  }
+
   function mount() {
-    const project = document.querySelector("script[data-galley-project]")?.dataset.galleyProject;
-    if (!project) return;
     const backdrop = buildBackdrop();
     const listEl = backdrop.querySelector("#gh-list");
     const diffEl = backdrop.querySelector("#gh-diff-body");
@@ -117,27 +125,18 @@
     const saveForm = backdrop.querySelector("#gh-save-form");
     const labelInput = backdrop.querySelector("#gh-label-input");
 
-    async function historyRequest(url, body) {
+    async function restore(id, files) {
       try {
-        const res = await fetch(url, {
-          method: body ? "POST" : "GET",
-          headers: { "Content-Type": "application/json", "X-Galley-Project": project },
-          body: JSON.stringify(body),
+        await window.galleyFlushReview?.();
+        const { restoredFiles } = await apiJson(`/api/history/${encodeURIComponent(id)}/restore`, {
+          method: "POST",
+          body: JSON.stringify({ files, includeAnnotations: includeAnnotations || files?.includes(".galley/annotations.json") }),
         });
-        if (!res.ok) throw new Error(await res.text());
-        return url.endsWith("?format=md") ? await res.text() : await res.json();
+        window.dispatchEvent(new CustomEvent("galley-restore", { detail: restoredFiles }));
+        window.location.reload();
       } catch (err) {
         metaEl.textContent = err.message;
       }
-    }
-
-    async function restore(id, files) {
-      const data = await historyRequest(`/api/history/${encodeURIComponent(id)}/restore`, {
-        files, includeAnnotations: includeAnnotations || files?.includes(".galley/annotations.json"),
-      });
-      if (!data) return;
-      window.dispatchEvent(new CustomEvent("galley-restore", { detail: data.restoredFiles }));
-      window.location.reload();
     }
 
     function setTriggersCount(count) {
@@ -148,8 +147,7 @@
     }
 
     async function refreshList(keepSelected) {
-      const data = await historyRequest(`/api/history${namedOnly ? "?named=1" : ""}`);
-      if (!data) return;
+      const data = await apiJson(`/api/history${namedOnly ? "?named=1" : ""}`);
       if (!data.canRestore) {
         restoreBtn.remove();
         incAnnToggle.closest("label").remove();
@@ -214,7 +212,10 @@
           ev.stopPropagation();
           const next = window.prompt("Name this version:", rev.label || "");
           if (next === null) return;
-          if (!await historyRequest(`/api/history/${encodeURIComponent(rev.id)}/label`, { label: next })) return;
+          await apiJson(`/api/history/${encodeURIComponent(rev.id)}/label`, {
+            method: "POST",
+            body: JSON.stringify({ label: next }),
+          });
           await refreshList(true);
         });
         listEl.appendChild(item);
@@ -230,10 +231,16 @@
       const rev = revisions.find((r) => r.id === revId);
       if (!rev) return;
       metaEl.textContent = `${rev.id} · ${formatTime(rev.timestamp)} · +${rev.summary.wordsAdded} / -${rev.summary.wordsRemoved} words`;
-      const data = await historyRequest(`/api/history/${encodeURIComponent(revId)}/diff`);
-      if (!data) return;
-      lastDiff = data;
-      renderDiff(data);
+      lastDiff = null;
+      diffEl.replaceChildren();
+      try {
+        const data = await apiJson(`/api/history/${encodeURIComponent(revId)}/diff`);
+        if (revId !== selectedId) return;
+        lastDiff = data;
+        renderDiff(data);
+      } catch (err) {
+        if (revId === selectedId) metaEl.textContent = err.message;
+      }
     }
 
     function renderOpsInto(el, ops) {
@@ -350,15 +357,27 @@
     saveForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const label = labelInput.value.trim();
-      if (!await historyRequest("/api/history/snapshot", { label: label || undefined })) return;
-      labelInput.value = "";
-      await refreshList(false);
+      try {
+        await window.galleyFlushReview?.();
+        await apiJson("/api/history/snapshot", {
+          method: "POST",
+          body: JSON.stringify({ label: label || undefined }),
+        });
+        labelInput.value = "";
+        await refreshList(false);
+      } catch (err) {
+        metaEl.textContent = err.message;
+      }
     });
 
     copyMdBtn.addEventListener("click", async () => {
       if (!selectedId) return;
-      const md = await historyRequest(`/api/history/${encodeURIComponent(selectedId)}/diff?format=md`);
-      if (!md) return;
+      const res = await fetch(`/api/history/${encodeURIComponent(selectedId)}/diff?format=md`, { headers });
+      if (!res.ok) {
+        metaEl.textContent = await res.text();
+        return;
+      }
+      const md = await res.text();
       if (navigator.clipboard) await navigator.clipboard.writeText(md);
       copyMdBtn.textContent = "Copied!";
       setTimeout(() => {
@@ -385,9 +404,9 @@
       document.body.appendChild(fab);
     }
 
-    historyRequest("/api/history").then((d) => {
-      if (d) setTriggersCount(d.totalCount ?? (d.revisions || []).length);
-    });
+    apiJson("/api/history")
+      .then((d) => setTriggersCount(d.totalCount ?? (d.revisions || []).length))
+      .catch(() => {});
   }
 
   if (document.readyState === "loading") {

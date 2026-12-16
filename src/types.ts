@@ -1,12 +1,16 @@
 export interface Annotation {
-  resolved?: boolean;
   id: string;
+  resolved?: boolean;
   kind?: "highlight" | "edit" | "region";
   targetKind?: "html" | "pdf" | "latex";
   paraNum?: number | null;
   paraEnd?: number | null;
   page?: number | null;
   pageEnd?: number | null;
+  pdfVersion?: string;
+  repeated?: boolean;
+  prefix?: string;
+  suffix?: string;
   rects?: Array<[number, number, number, number]>;
   region?: [number, number, number, number];
   texFile?: string;

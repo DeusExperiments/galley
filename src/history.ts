@@ -11,6 +11,7 @@ import {
   loadAnnotations,
   loadDraft,
   normalizeDraft,
+  REVIEW_MARKER,
   resolveStatePaths,
   saveAnnotations,
   saveDraft,
@@ -167,7 +168,7 @@ export function collectTrackedFiles(rootDir: string, stateDir: string): Map<stri
         continue;
       }
       if (st.isDirectory()) {
-        walk(full);
+        if (!existsSync(join(full, REVIEW_MARKER))) walk(full);
       } else if (st.isFile() && st.size <= MAX_TRACKED_FILE_BYTES) {
         const rel = toPosixRel(resolvedRoot, full);
         if (isTrackedTextRelPath(rel)) {

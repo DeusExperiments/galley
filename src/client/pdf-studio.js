@@ -541,8 +541,7 @@ async function openTexSourceEditor(texFile, texLine, x, y) {
       replacement: ta.value,
       createdAt: Date.now(),
     };
-    const nextPatches = [...(Array.isArray(draftState?.texPatches) ? draftState.texPatches : []), patch];
-    const data = await saveReview("/api/draft", { draft: { updatedAt: Date.now(), texPatches: nextPatches } });
+    const data = await saveReview("/api/draft", { draft: { updatedAt: Date.now(), texPatches: [patch] } });
     if (!data) return;
     draftState = data.draft;
     updateNotesUi();

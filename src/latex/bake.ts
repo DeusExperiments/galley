@@ -1,7 +1,7 @@
 import { lstatSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { copyProjectFiles } from "../bake.js";
-import { projectFiles, resolveBakeState } from "../state.js";
+import { latexFiles, loadDraft, resolveBakeState } from "../state.js";
 import type { LatexBakeResult } from "../types.js";
 import { applyTexWindowEdit, compileLatex, detectLatexEntry } from "./compiler.js";
 
@@ -15,6 +15,15 @@ export interface BakeLatexOptions {
   onExcluded?: (path: string) => void;
 }
 
+export function copyCleanLatexTree(
+  srcDir: string, dstDir: string, stateDir: string, copied?: Map<string, bigint>, skipPdf?: string,
+  output?: { files: Set<string>; onExcluded?: (path: string) => void },
+): void {
+  const skip = skipPdf && resolve(srcDir, relative(dstDir, skipPdf));
+  const files = latexFiles(resolve(srcDir), resolve(stateDir), skip, resolve(dstDir), output?.onExcluded);
+  copyProjectFiles(srcDir, dstDir, files, output?.files ?? new Set(), copied);
+}
+
 export async function bakeLatex(opts: BakeLatexOptions): Promise<LatexBakeResult> {
   const detected = opts.texEntry
     ? { rootDir: resolve(opts.sourceDir), texEntry: opts.texEntry }
@@ -24,10 +33,9 @@ export async function bakeLatex(opts: BakeLatexOptions): Promise<LatexBakeResult
   }
 
   const outDir = resolve(opts.outDir);
-  const statePaths = resolveBakeState(detected.rootDir, outDir, opts.stateDir);
-  const patches = statePaths.draft.texPatches ?? [];
-  const pdfName = detected.texEntry.replace(/\.tex$/i, ".pdf");
-  const pdf = join(outDir, pdfName);
+  const statePaths = resolveBakeState(detected.rootDir, outDir, opts.stateDir, detected.texEntry);
+  const patches = loadDraft(statePaths).texPatches ?? [];
+  const pdf = join(outDir, detected.texEntry.replace(/\.tex$/i, ".pdf"));
   const previous = lstatSync(pdf, { bigint: true, throwIfNoEntry: false });
   if (patches.length && !opts.compilePdf && previous) {
     throw new Error("Output contains a PDF from before these edits. Use --compile or a fresh --out directory.");
@@ -37,10 +45,10 @@ export async function bakeLatex(opts: BakeLatexOptions): Promise<LatexBakeResult
       statePaths.outputFiles.delete(pdf.slice(0, -3) + ext);
     }
   }
-  const skip = new Set(["dist", statePaths.stateDir, outDir]);
-  if (patches.length || opts.compilePdf) skip.add(join(detected.rootDir, pdfName));
-  const files = projectFiles(detected.rootDir, skip, { latex: true, onExcluded: opts.onExcluded });
-  copyProjectFiles(detected.rootDir, outDir, files, statePaths.outputFiles);
+  const skipPdf = patches.length || opts.compilePdf ? pdf : undefined;
+  copyCleanLatexTree(detected.rootDir, outDir, statePaths.baseDir, undefined, skipPdf, {
+    files: statePaths.outputFiles, onExcluded: opts.onExcluded,
+  });
   // Apply from the bottom up so earlier lines keep their original positions.
   for (const p of patches.sort((a, b) => b.startLine - a.startLine)) {
     applyTexWindowEdit(outDir, p.file, p.startLine, p.endLine, p.original, p.replacement);

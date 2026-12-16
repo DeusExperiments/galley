@@ -28,7 +28,7 @@ export interface TexSourceWindow {
 
 const ENGINE_ORDER = ["latexmk", "pdflatex", "xelatex", "lualatex", "tectonic"];
 
-export function detectLatexEntry(targetPath: string): DetectedLatexProject | null {
+export function detectLatexEntry(targetPath: string, explicit = false): DetectedLatexProject | null {
   const abs = resolve(targetPath);
   if (!existsSync(abs)) return null;
   const st = statSync(abs);
@@ -37,7 +37,7 @@ export function detectLatexEntry(targetPath: string): DetectedLatexProject | nul
     return { rootDir: dirname(abs), texEntry: basename(abs) };
   }
   if (!st.isDirectory()) return null;
-  if (existsSync(join(abs, "index.html"))) return null;
+  if (!explicit && existsSync(join(abs, "index.html"))) return null;
 
   const entries = readdirSync(abs)
     .filter((f) => extname(f).toLowerCase() === ".tex")

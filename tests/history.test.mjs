@@ -48,7 +48,7 @@ describe("galley version history", () => {
     writeFileSync(two, "Unrelated");
     switchTo("one");
     history("save");
-    const paths = resolveStatePaths(dir);
+    const paths = resolveStatePaths(dir, ".galley", "main.tex");
     writeFileSync(one, "Edited");
     writeFileSync(two, "New chapter");
     switchTo("two");
@@ -203,7 +203,7 @@ describe("galley version history", () => {
     assert.throws(() => restore(tex, "--file", "paper.tex", "--file", "other.tex"), /this document/);
     assert.equal(readFileSync(tex, "utf8"), "After");
 
-    const paths = resolveStatePaths(dir);
+    const paths = resolveStatePaths(dir, ".galley", "paper.tex");
     saveDraft(paths, { ...emptyDraft(), texPatches: [
       { id: "p", file: "paper.tex", startLine: 1, endLine: 1, original: "Before", replacement: "Later" },
     ] });
@@ -235,7 +235,7 @@ describe("galley version history", () => {
     const source = join(dir, "main.tex");
     const write = body => writeFileSync(source, "\\documentclass{article}\n\\begin{document}\n" + body + "\n\\end{document}");
     write("\\InvalidGalleyCommand");
-    const paths = resolveStatePaths(dir);
+    const paths = resolveStatePaths(dir, ".galley", "main.tex", true);
     captureRevision({ rootDir: dir, stateDir: paths.stateDir, entry: "main.tex", author: "system", trigger: "initial" });
     write("\\input{chapter}");
     writeFileSync(join(dir, "chapter.tex"), "Before");

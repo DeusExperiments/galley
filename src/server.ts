@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { basename, dirname, extname, join, normalize, resolve } from "node:path";
+import { basename, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   captureRevision,
@@ -13,8 +12,8 @@ import {
   labelRevision,
   listRevisions,
   readRevisionFile,
-  restoreRevision,
   restorableFiles,
+  restoreRevision,
 } from "./history.js";
 import {
   applyTexWindowEdit,
@@ -33,6 +32,9 @@ import {
 } from "./latex/synctex.js";
 import {
   isAnnotationList,
+  hashJson,
+  hashSource,
+  isDraftInput,
   loadAnnotations,
   loadDraft,
   mergeAnnotations,
@@ -45,7 +47,6 @@ import {
   sortAnnotations,
   withReviewWrite,
 } from "./state.js";
-import type { DraftState } from "./types.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const ALLOWED_ORIGIN_RE = /^(?:null|https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?)$/;
@@ -75,6 +76,7 @@ export interface ServeOptions {
   host?: string;
   port?: number;
   stateDir?: string;
+  adoptReview?: boolean;
   injectStudio?: boolean;
   enableHistory?: boolean;
   watchExternal?: boolean;
@@ -107,61 +109,35 @@ function getPdfJsRoot(): string | null {
   }
 }
 
-export function resolveServeTarget(opts: ServeOptions): {
-  mode: "html" | "pdf" | "latex";
-  rootDir: string;
-  pdfPath: string | null;
-  texEntry: string | null;
-} {
-  const target = resolve(opts.articleDir);
-  if (opts.texFile) {
-    const texAbs = resolve(opts.texFile);
-    const rootDir = existsSync(target) && statSync(target).isDirectory() ? target : dirname(texAbs);
-    const texEntry = basename(texAbs);
-    const pdfPath = join(rootDir, `${texEntry.replace(/\.tex$/i, "")}.pdf`);
-    return { mode: "latex", rootDir, pdfPath, texEntry };
-  }
-  if (opts.pdfFile) {
-    const pdfPath = resolve(opts.pdfFile);
-    const rootDir = existsSync(target) && statSync(target).isDirectory() ? target : dirname(pdfPath);
-    return { mode: "pdf", rootDir, pdfPath, texEntry: null };
-  }
-  if (existsSync(target) && statSync(target).isFile()) {
-    const ext = extname(target).toLowerCase();
-    if (ext === ".tex") {
-      const rootDir = dirname(target);
-      const texEntry = basename(target);
-      return { mode: "latex", rootDir, pdfPath: join(rootDir, `${texEntry.replace(/\.tex$/i, "")}.pdf`), texEntry };
-    }
-    if (ext === ".pdf") {
-      return { mode: "pdf", rootDir: dirname(target), pdfPath: target, texEntry: null };
+export function resolveReviewProject(opts: ServeOptions, bind = false) {
+  if (opts.pdfFile && opts.texFile) throw new Error("Choose one PDF or LaTeX entry.");
+  const explicit = opts.texFile ?? opts.pdfFile;
+  const local = explicit && resolve(opts.articleDir, explicit);
+  const target = local && existsSync(local) ? local : resolve(explicit ?? opts.articleDir);
+  const file = statSync(target).isFile();
+  const rootDir = file ? dirname(target) : target;
+  const mode = opts.mode ?? "auto";
+  let entry = file ? basename(target) : "index.html";
+  if (!file && mode !== "html") {
+    const tex = mode !== "pdf" && detectLatexEntry(rootDir, mode === "latex");
+    if (tex) entry = tex.texEntry;
+    else if (mode === "latex") throw new Error("Choose a LaTeX entry file.");
+    else if (mode === "pdf" || !existsSync(join(rootDir, entry))) {
+      const pdfs = readdirSync(rootDir).filter(f => /\.pdf$/i.test(f));
+      if (pdfs.length === 1) entry = pdfs[0];
+      else if (mode === "pdf" || pdfs.length > 1) throw new Error("Choose a PDF file explicitly.");
     }
   }
-  if (opts.mode === "html") {
-    return { mode: "html", rootDir: target, pdfPath: null, texEntry: null };
+  const kind: "latex" | "pdf" | "html" = /\.tex$/i.test(entry) ? "latex" : /\.pdf$/i.test(entry) ? "pdf" : "html";
+  if ((explicit && !file) || (kind === "html" && entry !== "index.html") ||
+      (opts.texFile && kind !== "latex") || (opts.pdfFile && kind !== "pdf") || (mode !== "auto" && mode !== kind)) {
+    throw new Error("Choose an HTML article directory, a PDF or a LaTeX entry matching the requested mode.");
   }
-  if (opts.mode !== "pdf") {
-    const detectedTex = detectLatexEntry(target);
-    if (detectedTex) {
-      return {
-        mode: "latex",
-        rootDir: detectedTex.rootDir,
-        pdfPath: join(detectedTex.rootDir, `${detectedTex.texEntry.replace(/\.tex$/i, "")}.pdf`),
-        texEntry: detectedTex.texEntry,
-      };
-    }
-  }
-  if (existsSync(target) && statSync(target).isDirectory() && !existsSync(join(target, "index.html"))) {
-    const pdfs = readdirSync(target)
-      .filter((f) => extname(f).toLowerCase() === ".pdf")
-      .sort();
-    if (pdfs.length === 1 || opts.mode === "pdf") {
-      if (pdfs.length > 0) {
-        return { mode: "pdf", rootDir: target, pdfPath: join(target, pdfs[0]), texEntry: null };
-      }
-    }
-  }
-  return { mode: "html", rootDir: target, pdfPath: null, texEntry: null };
+  if (bind && opts.adoptReview && !existsSync(join(rootDir, entry))) throw new Error("Choose an existing document to adopt this review.");
+  const paths = resolveStatePaths(rootDir, opts.stateDir, entry, bind && opts.adoptReview ? "adopt" : bind);
+  const pdfPath = kind === "html" ? null : join(rootDir, entry.replace(/\.tex$/i, ".pdf"));
+  const texEntry = kind === "html" ? null : entry.replace(/\.pdf$/i, ".tex");
+  return { mode: kind, rootDir, entry, pdfPath, texEntry, paths, canApply: kind !== "pdf", engine: opts.texEngine };
 }
 
 function sendPdfWithRange(req: IncomingMessage, res: ServerResponse, pdfPath: string, headOnly: boolean): void {
@@ -257,50 +233,53 @@ async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; data: unk
   }
 }
 
-export function injectStudioAssets(html: string, projectId = ""): string {
+export function injectStudioAssets(html: string, projectId = "", stateDir?: string): string {
   let out = html;
-  const cssTag = '<link rel="stylesheet" href="/__galley/studio.css" data-galley-injected="1">';
-  const histCssTag = '<link rel="stylesheet" href="/__galley/history.css" data-galley-injected="1">';
-  const identity = /^[a-f0-9]{64}$/.test(projectId) ? ` data-galley-project="${projectId}"` : "";
-  const jsTag = `<script src="/__galley/studio.js" defer data-galley-injected="1"${identity}></script>`;
-  const histJsTag = '<script src="/__galley/history.js" defer data-galley-injected="1"></script>';
-
+  const assets = ["studio", "history"];
   if (!out.includes("/__galley/studio.css")) {
+    const styles = assets.map(name => `<link rel="stylesheet" href="/__galley/${name}.css" data-galley-injected="1">`).join("\n  ");
     out = /<\/head>/i.test(out)
-      ? out.replace(/<\/head>/i, `  ${cssTag}\n  ${histCssTag}\n</head>`)
-      : `${cssTag}\n${histCssTag}\n${out}`;
+      ? out.replace(/<\/head>/i, `  ${styles}\n</head>`)
+      : `${styles}\n${out}`;
   }
   if (!out.includes("/__galley/studio.js")) {
+    let identity = /^[a-f0-9]{64}$/.test(projectId) ? ` data-galley-project="${projectId}"` : "";
+    if (stateDir) {
+      // CLI and API restores also invalidate the browser's cached copy on the next load.
+      const { revisions } = listRevisions(stateDir);
+      for (const field of ["annotations", "draft"]) {
+        const restored = revisions.find(r => r.restoredFiles?.includes(`.galley/${field}.json`));
+        if (restored) identity += ` data-${field}-restore="${Number(restored.timestamp)}"`;
+      }
+    }
+    const scripts = assets.map(name => `<script src="/__galley/${name}.js" defer data-galley-injected="1"${name === "studio" ? identity : ""}></script>`).join("\n  ");
     out = /<\/body>/i.test(out)
-      ? out.replace(/<\/body>/i, `  ${jsTag}\n  ${histJsTag}\n</body>`)
-      : `${out}\n${jsTag}\n${histJsTag}`;
+      ? out.replace(/<\/body>/i, `  ${scripts}\n</body>`)
+      : `${out}\n${scripts}`;
   }
   return out;
 }
 
 export async function startServer(opts: ServeOptions): Promise<RunningServer> {
-  const resolvedTarget = resolveServeTarget(opts);
-  const rootDir = resolvedTarget.rootDir;
-  const serverMode = resolvedTarget.mode;
+  const review = resolveReviewProject(opts, true);
+  const { rootDir, paths: statePaths, mode: serverMode } = review;
   const isPdfLike = serverMode === "pdf" || serverMode === "latex";
-  const texEntry = resolvedTarget.texEntry;
-  let activePdfPath = resolvedTarget.pdfPath;
-  const entry = texEntry ?? basename(activePdfPath ?? "index.html");
+  const texEntry = serverMode === "latex" ? review.texEntry : null;
+  let activePdfPath = review.pdfPath;
   const host = opts.host ?? "127.0.0.1";
   const port = opts.port ?? 8766;
   const injectStudio = opts.injectStudio ?? true;
   const enableHistory = opts.enableHistory ?? true;
   const watchExternal = opts.watchExternal ?? true;
-  const statePaths = resolveStatePaths(rootDir, opts.stateDir ?? ".galley");
-  const projectId = createHash("sha256")
-    .update(JSON.stringify([rootDir, resolve(statePaths.stateDir), ...(isPdfLike ? [serverMode, activePdfPath] : [])]))
-    .digest("hex");
+  const projectId = hashJson([rootDir, resolve(statePaths.stateDir), ...(isPdfLike ? [serverMode, activePdfPath] : [])]);
   const clientDir = getClientAssetDir();
   const pdfJsRoot = getPdfJsRoot();
   const sseClients = new Set<ServerResponse>();
   let compileInFlight: Promise<Awaited<ReturnType<typeof compileLatex>>> | null = null;
+  const fileVersion = (file: string | null) => file && statSync(file, { bigint: true, throwIfNoEntry: false })?.ctimeNs.toString();
+  let failedBuild: { stamp: string | null | undefined; error: string } | undefined;
+  let cachedPdf: { stamp: string; hash: string } | undefined;
 
-  let buildError: string | undefined;
   const broadcastLatexCompiled = (res: Awaited<ReturnType<typeof compileLatex>>) => {
     const payload = `event: compiled\ndata: ${JSON.stringify({
       ok: res.ok,
@@ -333,7 +312,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         res.errorSummary = "No TeX engine installed.";
       }
       if (!res.ok && restoring) res.errorSummary = "Source restored. PDF rebuild failed. " + res.errorSummary;
-      buildError = res.ok ? undefined : res.errorSummary || "LaTeX build failed";
+      failedBuild = res.ok ? undefined : { stamp: fileVersion(activePdfPath), error: res.errorSummary || "LaTeX build failed" };
       broadcastLatexCompiled(res);
       return res;
     })();
@@ -367,7 +346,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   };
 
   let writeQueue: Promise<void> = Promise.resolve();
-  const enqueueWrite = <T>(fn: () => T | Promise<T>): Promise<T> => {
+  const enqueue = <T>(fn: () => T | Promise<T>): Promise<T> => {
     const next = writeQueue.then(fn, fn);
     writeQueue = next.then(
       () => undefined,
@@ -375,6 +354,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     );
     return next;
   };
+  const enqueueWrite = <T>(fn: () => T | Promise<T>) => enqueue(() => withReviewWrite(statePaths, fn));
 
   let closed = false;
   let suppressWatchUntil = 0;
@@ -390,7 +370,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       if (closed) return;
       void enqueueWrite(() =>
         captureRevision({
-          rootDir, entry,
+          entry: review.entry, rootDir,
           stateDir: statePaths.stateDir,
           author: "human",
           trigger: "autosave",
@@ -417,13 +397,13 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   }
 
   if (enableHistory) {
-    captureRevision({
-      rootDir, entry,
+    await enqueueWrite(() => captureRevision({
+      entry: review.entry, rootDir,
       stateDir: statePaths.stateDir,
       author: "system",
       trigger: "initial",
       pdfPath: activePdfPath ?? undefined,
-    });
+    }));
   }
 
   if (enableHistory && watchExternal && existsSync(rootDir)) {
@@ -435,7 +415,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         if (norm.startsWith(".") || norm.includes("/.") || norm.startsWith("dist/") || norm.startsWith("node_modules/")) {
           return;
         }
-        if (!isTrackedTextRelPath(norm)) return;
+        if (!isTrackedTextRelPath(norm) || resolve(rootDir, norm).startsWith(statePaths.baseDir + sep)) return;
         if (externalEditTimer) clearTimeout(externalEditTimer);
         externalEditTimer = setTimeout(() => {
           externalEditTimer = null;
@@ -445,7 +425,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
               await triggerLatexCompile();
             }
             captureRevision({
-              rootDir, entry,
+              entry: review.entry, rootDir,
               stateDir: statePaths.stateDir,
               author: "agent",
               trigger: "external-edit",
@@ -465,7 +445,6 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     const method = (req.method ?? "GET").toUpperCase();
     const rawUrl = req.url ?? "/";
     const cleanPath = decodeURIComponent(rawUrl.split("?", 1)[0] || "/");
-
     // EventSource cannot send custom headers.
     const project = req.headers["x-galley-project"] ??
       (cleanPath === "/api/latex/events" ? new URLSearchParams(rawUrl.split("?")[1]).get("project") : null);
@@ -496,19 +475,28 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         tool: "galley",
         mode: serverMode,
         articleDir: rootDir,
-        stateDir: statePaths.stateDir,
+        entry: review.entry,
+        stateDir: statePaths.baseDir,
       });
       return;
     }
 
     if (isPdfLike && cleanPath === "/api/pdf/info" && method === "GET") {
-      const stDoc = getSyncTexDoc();
+      const stamp = fileVersion(activePdfPath);
+      const buildError = failedBuild && failedBuild.stamp === stamp ? failedBuild.error : undefined;
+      // Rehash only after a file change. A touch or byte-identical copy keeps its highlights.
+      if (activePdfPath && stamp && stamp !== cachedPdf?.stamp && !compileInFlight && !buildError) {
+        cachedPdf = { stamp, hash: hashSource(readFileSync(activePdfPath)) };
+      }
       sendJson(req, res, 200, {
         mode: serverMode,
         title: texEntry ?? (activePdfPath ? basename(activePdfPath) : "PDF Proof"),
         pdfName: activePdfPath ? basename(activePdfPath) : null,
+        pdfVersion: !compileInFlight && !buildError && stamp ? cachedPdf?.hash : undefined,
+        pdfTimestamp: stamp,
         buildError,
-        hasSyncTex: Boolean(stDoc),
+        notesVersion: fileVersion(statePaths.annotationsJson),
+        hasSyncTex: !compileInFlight && !buildError && Boolean(getSyncTexDoc()),
         texEntry,
       });
       return;
@@ -609,7 +597,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
             const compiled = await triggerLatexCompile();
             if (enableHistory) {
               captureRevision({
-                rootDir, entry,
+                entry: review.entry, rootDir,
                 stateDir: statePaths.stateDir,
                 author: "human",
                 trigger: "autosave",
@@ -629,51 +617,74 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
 
     if (cleanPath === "/api/annotations") {
-      try {
-        if (method === "GET") {
-          const annotations = await enqueueWrite(() => loadAnnotations(statePaths));
-          return sendJson(req, res, 200, { annotations });
-        }
-        if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
-          return sendText(res, 405, "Method Not Allowed");
-        }
+      if (method === "GET") {
+        const items = await enqueue(() => loadAnnotations(statePaths));
+        sendJson(req, res, 200, { annotations: items });
+        return;
+      }
+      if (method === "POST" || method === "PUT" || method === "PATCH") {
         const parsed = await readJsonBody(req);
-        if (!parsed.ok) return sendText(res, parsed.code, parsed.error);
-        const payload = parsed.data as Record<string, unknown> | null;
-        const { id, resolved } = payload ?? {};
-        const items = Array.isArray(payload) ? payload : payload?.annotations;
-        if (method === "PATCH") {
-          if (typeof id !== "string" || !id.trim() || typeof resolved !== "boolean") {
-            return sendText(res, 400, "Expected an annotation ID and boolean resolved flag");
-          }
-          const annotations = await enqueueWrite(() => withReviewWrite(statePaths, () =>
-            setAnnotationResolved(statePaths, id, resolved)));
-          if (!annotations) return sendText(res, 404, "Unknown annotation ID");
-          scheduleHumanAutosave();
-          return sendJson(req, res, 200, { ok: true, annotations });
+        if (!parsed.ok) {
+          sendText(res, parsed.code, parsed.error);
+          return;
         }
-        if (!isAnnotationList(items)) return sendText(res, 400, "Expected annotations with unique IDs");
-        const annotations = await enqueueWrite(() => withReviewWrite(statePaths, () => {
+        const payload = parsed.data as Record<string, unknown> | null;
+        if (method === "PATCH") {
+          const { id, resolved } = payload ?? {};
+          if (typeof id !== "string" || !id.trim() || typeof resolved !== "boolean") {
+            sendText(res, 400, "Expected annotation ID and boolean resolved flag");
+            return;
+          }
+          const annotations = await enqueueWrite(() => setAnnotationResolved(statePaths, id, resolved));
+          if (!annotations) {
+            sendText(res, 404, "Unknown annotation ID");
+            return;
+          }
+          scheduleHumanAutosave();
+          sendJson(req, res, 200, { ok: true, count: annotations.length, annotations });
+          return;
+        }
+        // Older servers must reject a scoped write instead of treating it as a full replacement.
+        const previous = method === "PUT" ? payload?.previous : undefined;
+        const items = previous !== undefined ? payload?.changes : Array.isArray(payload) ? payload : payload?.annotations;
+        if (!isAnnotationList(items) || (previous !== undefined && !isAnnotationList(previous))) {
+          sendText(res, 400, "Expected annotations with unique IDs and optional boolean resolved flags");
+          return;
+        }
+        const finalItems = await enqueueWrite(() => {
           const existing = loadAnnotations(statePaths);
-          // A stale full save must not undo a CLI or another tab's decision.
-          const status = new Map(existing.map(a => [a.id, a.resolved]));
-          for (const item of items) if (status.has(item.id)) item.resolved = status.get(item.id);
-          const merged = method === "PUT" ? sortAnnotations(items) : mergeAnnotations(existing, items);
+          // The viewers replace only the notes they edited. Other tabs may have changed the rest.
+          const before = new Map(previous?.map(a => [a.id, a]));
+          const current = new Map(existing.map(a => [a.id, a]));
+          if (previous) {
+            const after = new Map(items.map(a => [a.id, a]));
+            for (const { id } of [...previous, ...items]) {
+              const saved = JSON.stringify(current.get(id));
+              if (JSON.stringify(before.get(id)) !== saved && JSON.stringify(after.get(id)) !== saved) return null;
+            }
+          }
+          // An older browser tab may predate a CLI resolve or reopen.
+          for (const item of items) {
+            if (current.has(item.id)) item.resolved = current.get(item.id)?.resolved;
+          }
+          const merged = method === "PUT" && !previous ? sortAnnotations(items) :
+            mergeAnnotations(existing.filter(a => !before.has(a.id)), items);
           saveAnnotations(statePaths, merged);
           return merged;
-        }));
+        });
+        if (!finalItems) return sendText(res, 409, "The annotation changed elsewhere. Reload and review your edits.");
         scheduleHumanAutosave();
-        sendJson(req, res, 200, { ok: true, count: annotations.length, annotations });
-      } catch (error) {
-        sendText(res, 500, (error as Error).message);
+        sendJson(req, res, 200, { ok: true, count: finalItems.length, annotations: finalItems });
+        return;
       }
+      sendText(res, 405, "Method Not Allowed");
       return;
     }
 
     if (cleanPath === "/api/draft") {
       if (method === "GET") {
-        const draft = await enqueueWrite(() => loadDraft(statePaths));
-        sendJson(req, res, 200, { draft });
+        const draft = await enqueue(() => loadDraft(statePaths));
+        sendJson(req, res, 200, { draft, draftHash: hashJson(draft) });
         return;
       }
       if (method === "POST" || method === "PUT") {
@@ -683,22 +694,28 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
           return;
         }
         const raw = parsed.data as Record<string, unknown>;
-        const incoming =
-          raw && typeof raw === "object" && "draft" in raw && raw.draft && typeof raw.draft === "object"
-            ? (raw.draft as Partial<DraftState>)
-            : (raw as Partial<DraftState>);
-        if (!incoming || typeof incoming !== "object") {
+        const incoming = raw && typeof raw === "object" && "draft" in raw ? raw.draft : raw;
+        if (!isDraftInput(incoming)) {
           sendText(res, 400, "Expected draft object");
           return;
         }
         const finalDraft = await enqueueWrite(() => {
-          const merged =
-            method === "PUT" ? normalizeDraft(incoming) : mergeDraft(loadDraft(statePaths), incoming);
+          const existing = loadDraft(statePaths);
+          if (method === "POST" && raw.draftHash === undefined) {
+            // The PDF editor appends new patches without sending a copy of the draft.
+            if (!incoming.texPatches?.length || Object.keys(incoming).some(k => k !== "texPatches" && k !== "updatedAt")) return null;
+            const ids = new Set(existing.texPatches?.map(p => p.id));
+            if (incoming.texPatches.some(p => ids.has(p.id))) return null;
+          } else if (raw.draftHash !== hashJson(existing)) return null;
+          const merged = method === "PUT"
+            ? normalizeDraft({ texPatches: existing.texPatches, ...incoming })
+            : mergeDraft(existing, incoming);
           saveDraft(statePaths, merged);
           return merged;
         });
+        if (!finalDraft) return sendText(res, 409, "The draft changed elsewhere. Reload and review your edits.");
         scheduleHumanAutosave();
-        sendJson(req, res, 200, { ok: true, draft: finalDraft });
+        sendJson(req, res, 200, { ok: true, draft: finalDraft, draftHash: hashJson(finalDraft) });
         return;
       }
       sendText(res, 405, "Method Not Allowed");
@@ -708,11 +725,11 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     if (cleanPath === "/api/history" && method === "GET") {
       const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
       const namedOnly = qs.get("named") === "1" || qs.get("named") === "true";
-      const all = await enqueueWrite(() => listRevisions(statePaths.stateDir, { namedOnly: false }));
+      const all = await enqueue(() => listRevisions(statePaths.stateDir, { namedOnly: false }));
       const filtered = namedOnly
         ? { headId: all.headId, revisions: all.revisions.filter((r) => Boolean(r.label) || r.trigger === "named") }
         : all;
-      sendJson(req, res, 200, { ...filtered, totalCount: all.revisions.length, canRestore: serverMode !== "pdf" });
+      sendJson(req, res, 200, { ...filtered, totalCount: all.revisions.length, canRestore: review.canApply });
       return;
     }
 
@@ -727,7 +744,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       const author = bodyObj.author === "agent" || bodyObj.author === "system" ? bodyObj.author : "human";
       const result = await enqueueWrite(() =>
         captureRevision({
-          rootDir, entry,
+          entry: review.entry, rootDir,
           stateDir: statePaths.stateDir,
           author,
           trigger: label ? "named" : "autosave",
@@ -749,7 +766,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       }
 
       if (!action && method === "GET") {
-        const rev = await enqueueWrite(() => getRevision(statePaths.stateDir, revId));
+        const rev = await enqueue(() => getRevision(statePaths.stateDir, revId));
         if (!rev) {
           sendText(res, 404, "Revision not found");
           return;
@@ -762,13 +779,13 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         const qs = new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?", 2)[1] : "");
         const against = qs.has("against") ? (qs.get("against") || null) : undefined;
         try {
-          const diff = await enqueueWrite(() => {
+          const diff = await enqueue(() => {
             const targetRev = getRevision(statePaths.stateDir, revId);
             if (!targetRev) throw new Error("Revision not found");
             const fromId = against === undefined ? targetRev.parentId : against;
             return {
               ...diffRevisions(statePaths.stateDir, fromId, revId),
-              restoreFiles: restorableFiles(rootDir, entry, targetRev),
+              restoreFiles: restorableFiles(rootDir, review.entry, targetRev),
             };
           });
           if (qs.get("format") === "md") {
@@ -789,7 +806,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
           sendText(res, 400, "Missing path query param");
           return;
         }
-        const content = await enqueueWrite(() => readRevisionFile(statePaths.stateDir, revId, relPath));
+        const content = await enqueue(() => readRevisionFile(statePaths.stateDir, revId, relPath));
         if (content === null) {
           sendText(res, 404, "File not found in revision");
           return;
@@ -816,7 +833,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       }
 
       if (action === "restore" && method === "POST") {
-        if (serverMode === "pdf") {
+        if (!review.canApply) {
           sendText(res, 403, "PDF reviews are read-only. Open the source to restore a version.");
           return;
         }
@@ -839,7 +856,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
             const restored = restoreRevision({
               rootDir,
               stateDir: statePaths.stateDir,
-              entry,
+              entry: review.entry,
               revId,
               includeAnnotations: includeAnnotations === true,
               files,
@@ -952,7 +969,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     // Static file resolution with path traversal guard
     const rel = cleanPath === "/" ? "index.html" : cleanPath.replace(/^\/+/, "");
     const candidate = resolve(rootDir, normalize(rel));
-    if (candidate !== rootDir && !candidate.startsWith(`${rootDir}/`)) {
+    if ((candidate !== rootDir && !candidate.startsWith(rootDir + sep)) ||
+        candidate.startsWith(statePaths.baseDir + sep)) {
       sendText(res, 403, "Forbidden");
       return;
     }
@@ -969,8 +987,9 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     const ext = extname(filePath).toLowerCase();
     const mime = MIME_TYPES[ext] ?? "application/octet-stream";
     let body: Buffer = readFileSync(filePath);
-    if (injectStudio && (ext === ".html" || ext === ".htm")) {
-      body = Buffer.from(injectStudioAssets(body.toString("utf8"), projectId), "utf8");
+    // The page editor and bake share one set of paragraph keys for index.html.
+    if (injectStudio && !isPdfLike && filePath === join(rootDir, "index.html")) {
+      body = Buffer.from(injectStudioAssets(body.toString("utf8"), projectId, statePaths.stateDir), "utf8");
     }
 
     res.writeHead(200, {
@@ -1004,7 +1023,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   if (!opts.quiet) {
     console.log(`Galley studio listening on ${url}`);
     console.log(`Article dir : ${rootDir}`);
-    console.log(`Sync state  : ${statePaths.stateDir}`);
+    console.log(`Sync state  : ${statePaths.baseDir}`);
   }
 
   return {

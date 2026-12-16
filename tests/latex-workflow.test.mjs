@@ -52,11 +52,12 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
     const outDir = join(dir, "dist");
     writeFileSync(join(dir, "index.html"), "<main>Article</main>");
     writeFileSync(join(dir, "main.tex"), "Article");
-    const paths = resolveStatePaths(dir);
-    mkdirSync(paths.stateDir);
-    writeFileSync(paths.draftMd, "Pending edits");
+    const paths = resolveStatePaths(dir, ".galley", "index.html", true);
+    const tex = resolveStatePaths(dir, ".galley", "main.tex", true);
+    mkdirSync(tex.stateDir, { recursive: true });
+    for (const p of [paths, tex]) writeFileSync(p.draftMd, "Pending edits");
     for (const raw of [null, "{", '{"texPatches":[{}]}']) {
-      if (raw) writeFileSync(paths.draftJson, raw);
+      if (raw) for (const p of [paths, tex]) writeFileSync(p.draftJson, raw);
       assert.throws(() => bakeArticle({ articleDir: dir, outDir }), /draft\.json/);
       await assert.rejects(bakeLatex({ sourceDir: dir, texEntry: "main.tex", outDir }), /draft\.json/);
       assert.ok(!existsSync(outDir));
@@ -85,7 +86,7 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
       const outDir = join(dir, "dist", String(i));
       mkdirSync(outDir, { recursive: true });
       for (const entry of ["index.html", "main.tex"]) writeFileSync(join(outDir, entry), "Old");
-      const paths = resolveStatePaths(outDir, review);
+      const paths = resolveStatePaths(outDir, review, i === 0 ? "index.html" : undefined, true);
       saveAnnotations(paths, [{ id: "private" }]);
       const html = verifyArticle({ articleDir: outDir, strict: true });
       const latex = verifyLatex({ projectDir: outDir, texEntry: "main.tex", strict: true });
@@ -137,6 +138,7 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
       const verify = () => html ? verifyArticle({ articleDir: outDir, strict: true }) : verifyLatex({ projectDir: outDir, strict: true });
       writeFileSync(join(dir, file), html ? "<main><p>Article</p></main>" : "Article");
       const run = (...args) => execFileSync(process.execPath, [CLI, ...args], { cwd: dir });
+      saveAnnotations(resolveStatePaths(dir, ".galley", file, true), [{ id: "one", quote: "Article", note: "Secret" }]);
       run("feedback", ".", "--out", "feedback.md");
       run("history", "save", ".");
       writeFileSync(join(dir, "history.json"), run("history", "list", ".", "--json"));
@@ -207,6 +209,7 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
     const cli = (...args) => execFileSync(process.execPath, [CLI, ...args], { cwd: dir, stdio: "pipe" });
     writeFileSync(join(dir, "index.html"), "<main>Blog</main>");
     writeFileSync(join(dir, "supplement.tex"), "Some text");
+    cli("history", "save", "supplement.tex");
     cli("bake", "supplement.tex", "--state-dir", ".galley", "--out", "dist");
     cli("verify", "dist/supplement.tex", "--strict");
     const error = "./my chapters/appendix.tex:3: Undefined control sequence.";
@@ -237,7 +240,7 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
     writeFileSync(join(sourceDir, "main.pdf"), "Private draft");
     writeFileSync(join(sourceDir, "figure.pdf"), "Figure");
     const patch = { id: "edit", file: "main.tex", startLine: 1, endLine: 1, original: "Draft", replacement: "Public" };
-    saveDraft(resolveStatePaths(sourceDir), { ...emptyDraft(), texPatches: [patch] });
+    saveDraft(resolveStatePaths(sourceDir, ".galley", "main.tex", true), { ...emptyDraft(), texPatches: [patch] });
     const bake = () => bakeLatex({ sourceDir, outDir });
     await bake();
     assert.equal(readFileSync(join(outDir, "main.tex"), "utf8"), "Public");

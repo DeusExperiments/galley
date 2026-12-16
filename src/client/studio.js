@@ -158,11 +158,12 @@
     const main = getArticleMain();
     if (!main) return;
 
-    const project = document.querySelector("script[data-galley-project]")?.dataset.galleyProject;
+    const { galleyProject: project, annotationsRestore, draftRestore } =
+      document.querySelector("script[data-galley-project]")?.dataset || {};
     const path = window.location.pathname;
     const scope = project ? project + ":" + (path === "/index.html" ? "/" : path) : path;
-    const STORAGE_KEY = "galley_annotations_v1:" + scope;
-    const DRAFT_STORAGE_KEY = "galley_draft_v1:" + scope;
+    const STORAGE_KEY = "galley_annotations_v1:" + scope + (annotationsRestore ? ":" + annotationsRestore : "");
+    const DRAFT_STORAGE_KEY = "galley_draft_v1:" + scope + (draftRestore ? ":" + draftRestore : "");
     const EDIT_MODE_KEY = "galley_edit_mode_v1:" + scope;
     const VOICE_CFG_KEY = "galley_voice_cfg_v1";
     const BLOCK_SELECTOR = "h1, h2, p, li, td, th, figcaption, aside, .debate-voice, .ncert-graph, .math-step, .table-caption, .scale-callout";
@@ -177,8 +178,14 @@
     }
     reindexAnnotationBlocks();
 
-    let annotations = loadAnnotations();
+    const cached = loadAnnotations();
+    let annotations = cached.annotations;
+    let savedNotes = cached.previous ?? structuredClone(annotations);
+    let draftHash = null;
+    let pendingDraft = null;
+    let draftChangedElsewhere = false;
     let draftState = loadDraft();
+    let draftConflict = "";
     let activeMenu = null;
     let activePopover = null;
     let activeVoiceCleanup = null;
@@ -188,31 +195,48 @@
     let lastFocusedEditable = null;
     let lastFocusedHeading = null;
     let pendingClearConfirm = false;
-    let pendingRevertDraftConfirm = false;
     let cachedSelectionRange = null;
     let cachedSelectionAt = 0;
     let syncEndpoint = null;
     let draftSyncEndpoint = null;
-    let syncReady = false;
+    const reviewRequest = {
+      mode: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Galley-Project": project },
+    };
+    let annotationsSynced = false;
+    let draftSynced = false;
+    let annotationWrites = Promise.resolve();
+    let draftWrites = Promise.resolve();
     let draftSaveTimer = null;
 
-    // Do not merge pre-restore edits back into the revision on reload.
     window.addEventListener("galley-restore", ({ detail }) => {
       if (detail.includes(".galley/annotations.json")) localStorage.removeItem(STORAGE_KEY);
       if (detail.includes(".galley/draft.json")) {
         clearTimeout(draftSaveTimer);
         draftSaveTimer = null;
+        clearPendingDraft();
         localStorage.removeItem(DRAFT_STORAGE_KEY);
       }
     });
 
+    function readReviewCache(key) {
+      return localStorage.getItem(key) ?? (project && path === "/index.html"
+        ? localStorage.getItem(key.replace(":/", ":/index.html")) : null);
+    }
+
     function loadDraft() {
       const empty = { version: 1, updatedAt: 0, meta: {}, headings: {}, sections: [], blocks: {}, inserts: [], snapshotParagraphs: [] };
       try {
-        const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
+        const raw = sessionStorage.getItem(DRAFT_STORAGE_KEY) ?? readReviewCache(DRAFT_STORAGE_KEY);
         if (!raw) return empty;
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object") return empty;
+        const cached = JSON.parse(raw);
+        // Old studio caches also contain acknowledged edits. Only replay an explicit pending write.
+        const parsed = project ? cached?.draft : cached;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return empty;
+        if (project) {
+          pendingDraft = raw;
+          draftHash = cached.draftHash;
+        }
         return {
           version: 1,
           updatedAt: Number(parsed.updatedAt || 0),
@@ -228,159 +252,180 @@
       }
     }
 
-    const reviewRequest = {
-      mode: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Galley-Project": project },
-    };
-
-    async function pushReview(url, data, method, keepalive = false) {
-      try {
-        const resp = await fetch(url, { ...reviewRequest, method, body: JSON.stringify(data), keepalive });
-        if (!resp.ok) throw new Error(await resp.text());
-        syncReady = true;
-        if (url === syncEndpoint) {
-          const saved = new Map((await resp.json()).annotations.map(a => [a.id, a.resolved]));
-          for (const ann of annotations) {
-            if (saved.has(ann.id)) setResolved(ann, saved.get(ann.id));
-          }
-          cacheAnnotations();
-        }
-      } catch (err) {
-        syncReady = false;
-        showToast(err.message || "Could not save review. Reload and try again.");
+    function changedNotes() {
+      const before = new Map(savedNotes.map(a => [a.id, a]));
+      const changed = [];
+      for (const a of annotations) {
+        if (JSON.stringify(before.get(a.id)) === JSON.stringify(a)) before.delete(a.id);
+        else changed.push(a);
       }
-      updateCounts();
+      return { previous: [...before.values()], changes: changed };
+    }
+
+    function displayNotes(items, redraw = false) {
+      const old = new Map(annotations.map(a => [a.id, a]));
+      const added = [];
+      annotations = items.map(item => {
+        const ann = old.get(item.id);
+        if (ann) {
+          setResolved(ann, item.resolved);
+          if (JSON.stringify(ann) === JSON.stringify(item)) {
+            old.delete(item.id);
+            return ann;
+          }
+        }
+        added.push(item);
+        return item;
+      });
+      old.forEach(a => unwrapMarks(a.id));
+      restoreBatch(redraw ? annotations : added);
     }
 
     function pushToSync(method, change) {
-      return pushReview(syncEndpoint, change || { annotations }, method);
+      if (!syncEndpoint) return;
+      // A status change must wait for the write that created the note.
+      annotationWrites = annotationWrites.then(async () => {
+        const sent = JSON.stringify(annotations);
+        const body = JSON.stringify(change || changedNotes());
+        const resp = await fetch(syncEndpoint, { ...reviewRequest, method, body });
+        if (!resp.ok) throw new Error(resp.statusText);
+        const data = await resp.json();
+        if (!change) savedNotes = JSON.parse(sent);
+        else {
+          const saved = savedNotes.find(a => a.id === change.id);
+          if (saved) saved.resolved = change.resolved;
+          const ann = annotations.find(a => a.id === change.id);
+          if (ann) setResolved(ann, change.resolved);
+        }
+        const pending = changedNotes();
+        annotationsSynced = !pending.previous.length && !pending.changes.length;
+        if (annotationsSynced) {
+          displayNotes(data.annotations);
+          savedNotes = structuredClone(annotations);
+        }
+        cacheAnnotations();
+      }).catch(() => {
+        annotationsSynced = false;
+        updateCounts();
+        showToast(change ? "Could not update annotation status" : "Could not sync annotations. Check for edits in another tab.");
+      });
+      return annotationWrites;
     }
 
-    function pushDraftToSync(method, keepalive) {
-      return pushReview(draftSyncEndpoint, { draft: draftState }, method, keepalive);
+    function cacheDraft() {
+      pendingDraft = JSON.stringify(project ? { draft: draftState, draftHash } : draftState);
+      try {
+        // Keep this tab's unsaved copy if another tab edits the shared recovery cache.
+        if (project) sessionStorage.setItem(DRAFT_STORAGE_KEY, pendingDraft);
+        localStorage.setItem(DRAFT_STORAGE_KEY, pendingDraft);
+      } catch (_) {
+        showToast("Could not save the draft in this browser");
+      }
+    }
+
+    function clearPendingDraft() {
+      try {
+        // A clean tab should not pick up another tab's recovery copy on reload.
+        sessionStorage.setItem(DRAFT_STORAGE_KEY, "");
+        if (localStorage.getItem(DRAFT_STORAGE_KEY) === pendingDraft) localStorage.removeItem(DRAFT_STORAGE_KEY);
+      } catch (_) {}
+      pendingDraft = null;
+    }
+
+    function showDraftConflict() {
+      draftSyncEndpoint = null;
+      draftChangedElsewhere = true;
+      draftSynced = false;
+      renderDrawerList();
+      showToast("The draft changed elsewhere. Open Notes to review your unsaved edits.");
+    }
+
+    function saveDraft(keepalive = false) {
+      draftSynced = false;
+      cacheDraft();
+      updateCounts();
+      renderDrawerList();
+      if (!draftSyncEndpoint) return;
+      draftWrites = draftWrites.then(async () => {
+        if (!draftSyncEndpoint || !pendingDraft) return;
+        const body = pendingDraft;
+        const resp = await fetch(draftSyncEndpoint, { ...reviewRequest, method: "PUT", body, keepalive });
+        if (resp.status === 409) return showDraftConflict();
+        if (!resp.ok) throw new Error(resp.statusText);
+        draftHash = (await resp.json()).draftHash;
+        if (body === pendingDraft) {
+          clearPendingDraft();
+          draftSynced = true;
+        } else if (pendingDraft) {
+          // An edit queued during this write must use the version we just saved.
+          cacheDraft();
+        }
+      }).catch(() => {
+        draftSynced = false;
+        showToast("Could not sync the draft to disk");
+      }).finally(updateCounts);
+      return draftWrites;
     }
 
     async function initDiskSync() {
-      // A standalone page cannot identify the project served on another port.
+      // A standalone page has no way to identify which project owns its cached edits.
       if (!project || !/^https?:$/.test(window.location.protocol)) return;
       const api = window.location.origin + "/api/";
       const remote = {};
-      try {
-        for (const field of ["annotations", "draft"]) {
-          const resp = await fetch(api + field, { ...reviewRequest, cache: "no-store" });
-          if (!resp.ok) return showToast(await resp.text());
-          remote[field] = (await resp.json())[field];
+      for (const field of ["annotations", "draft"]) {
+        try {
+          const response = await fetch(api + field, { ...reviewRequest, cache: "no-store" });
+          if (response.status === 409) {
+            showToast("The Galley project changed. Reload before syncing.");
+            return;
+          }
+          if (response.ok) Object.assign(remote, await response.json());
+        } catch (_) {
+          // A failed read must leave writes disabled for that file.
         }
-      } catch (_) {
-        return showToast("Could not load the Galley review. Edits will stay in this browser.");
       }
-      if (!Array.isArray(remote.annotations) || !remote.draft || typeof remote.draft !== "object") return;
-      syncEndpoint = api + "annotations";
-      draftSyncEndpoint = api + "draft";
-      syncReady = true;
+      if (!Array.isArray(remote.annotations)) {
+        showToast("Could not load annotations from disk. Check the Galley server.");
+        return;
+      }
 
-      // 1. Lossless merge of free-form draft edits FIRST so annotations restore onto live edited text
+      // Apply the saved draft before restoring notes. Never union it with a stale browser cache.
       let draftApplied = false;
-      if (remote.draft) {
-        const rMeta = remote.draft.meta && typeof remote.draft.meta === "object" ? remote.draft.meta : {};
-        const lMeta = draftState.meta && typeof draftState.meta === "object" ? draftState.meta : {};
-        const rHeadings = remote.draft.headings && typeof remote.draft.headings === "object" ? remote.draft.headings : {};
-        const lHeadings = draftState.headings && typeof draftState.headings === "object" ? draftState.headings : {};
-        const rSections = Array.isArray(remote.draft.sections) ? remote.draft.sections : [];
-        const lSections = Array.isArray(draftState.sections) ? draftState.sections : [];
-        const rBlocks = remote.draft.blocks && typeof remote.draft.blocks === "object" ? remote.draft.blocks : {};
-        const rInserts = Array.isArray(remote.draft.inserts) ? remote.draft.inserts : [];
-        const lBlocks = draftState.blocks || {};
-        const lInserts = draftState.inserts || [];
-        const remoteNewer = Number(remote.draft.updatedAt || 0) > Number(draftState.updatedAt || 0);
-        const mergedMeta = remoteNewer ? Object.assign({}, lMeta, rMeta) : Object.assign({}, rMeta, lMeta);
-        const mergedHeadings = remoteNewer ? Object.assign({}, lHeadings, rHeadings) : Object.assign({}, rHeadings, lHeadings);
-        const mergedBlocks = remoteNewer ? Object.assign({}, lBlocks, rBlocks) : Object.assign({}, rBlocks, lBlocks);
-        const secMap = new Map();
-        (remoteNewer ? lSections : rSections).forEach((x) => { if (x && x.id) secMap.set(x.id, x); });
-        (remoteNewer ? rSections : lSections).forEach((x) => { if (x && x.id) secMap.set(x.id, x); });
-        const insMap = new Map();
-        (remoteNewer ? lInserts : rInserts).forEach((x) => { if (x && x.id) insMap.set(x.id, x); });
-        (remoteNewer ? rInserts : lInserts).forEach((x) => { if (x && x.id) insMap.set(x.id, x); });
-        const mergedSections = Array.from(secMap.values());
-        const mergedInserts = Array.from(insMap.values());
-        const hasRemoteAdditions =
-          Object.keys(rMeta).some((k) => mergedMeta[k] !== lMeta[k]) ||
-          Object.keys(rHeadings).some((k) => JSON.stringify(mergedHeadings[k]) !== JSON.stringify(lHeadings[k])) ||
-          rSections.some((x) => x && x.id && JSON.stringify(secMap.get(x.id)) !== JSON.stringify(lSections.find((y) => y && y.id === x.id))) ||
-          Object.keys(rBlocks).some((k) => JSON.stringify(mergedBlocks[k]) !== JSON.stringify(lBlocks[k])) ||
-          rInserts.some((x) => x && x.id && JSON.stringify(insMap.get(x.id)) !== JSON.stringify(lInserts.find((y) => y && y.id === x.id)));
-        const hasLocalAdditions =
-          Object.keys(lMeta).some((k) => mergedMeta[k] !== rMeta[k]) ||
-          Object.keys(lHeadings).some((k) => JSON.stringify(mergedHeadings[k]) !== JSON.stringify(rHeadings[k])) ||
-          lSections.some((x) => x && x.id && JSON.stringify(secMap.get(x.id)) !== JSON.stringify(rSections.find((y) => y && y.id === x.id))) ||
-          Object.keys(lBlocks).some((k) => JSON.stringify(mergedBlocks[k]) !== JSON.stringify(rBlocks[k])) ||
-          lInserts.some((x) => x && x.id && JSON.stringify(insMap.get(x.id)) !== JSON.stringify(rInserts.find((y) => y && y.id === x.id)));
-
-        draftState = {
-          version: 1,
-          updatedAt: Math.max(Number(remote.draft.updatedAt || 0), Number(draftState.updatedAt || 0)),
-          meta: mergedMeta,
-          headings: mergedHeadings,
-          sections: mergedSections,
-          blocks: mergedBlocks,
-          inserts: mergedInserts,
-          snapshotParagraphs: draftState.snapshotParagraphs.length
-            ? draftState.snapshotParagraphs
-            : Array.isArray(remote.draft.snapshotParagraphs)
-              ? remote.draft.snapshotParagraphs
-              : [],
-        };
-        if (hasRemoteAdditions) {
+      if (remote.draft && typeof remote.draft === "object" && !Array.isArray(remote.draft) && typeof remote.draftHash === "string") {
+        flushPendingDraftNow(false);
+        draftSyncEndpoint = api + "draft";
+        const { texPatches, ...htmlDraft } = remote.draft;
+        if (!pendingDraft || JSON.stringify(htmlDraft) === JSON.stringify(draftState)) {
+          clearPendingDraft();
+          draftHash = remote.draftHash;
+          draftState = htmlDraft;
           applyDraftToDom();
           draftApplied = true;
+          draftSynced = true;
+        } else if (draftConflict || draftHash !== remote.draftHash) {
+          showDraftConflict();
+        } else {
+          await saveDraft();
         }
-        try {
-          window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draftState));
-        } catch (_) {}
-        if (hasLocalAdditions) {
-          await pushDraftToSync("POST");
-        }
-      }
-
-      // 2. Lossless merge of annotations AFTER draft DOM is in place
-      const byId = new Map();
-      (remote.annotations || []).forEach((item) => {
-        if (item && item.id) byId.set(item.id, item);
-      });
-      let localHadExtras = false;
-      annotations.forEach((item) => {
-        if (item && item.id) {
-          if (!byId.has(item.id)) localHadExtras = true;
-          else setResolved(item, byId.get(item.id).resolved);
-          byId.set(item.id, item);
-        }
-      });
-
-      const merged = Array.from(byId.values()).sort(
-        (a, b) => (a.paraNum || 0) - (b.paraNum || 0) || (a.createdAt || 0) - (b.createdAt || 0)
-      );
-
-      const existingIds = new Set(annotations.map((a) => a.id));
-      annotations = merged;
-      reindexAnnotationBlocks();
-      if (draftApplied) {
-        restoreBatch(annotations);
       } else {
-        const newOnes = merged.filter((ann) => !existingIds.has(ann.id));
-        restoreBatch(newOnes);
+        showToast("Could not load the draft from disk. Draft edits will stay in this browser.");
       }
 
-      try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(annotations));
-      } catch (_) {}
-
-      if (localHadExtras || (annotations.length > 0 && (remote.annotations || []).length === 0)) {
-        await pushToSync("POST");
+      // Replay unsaved edits only. A previously synced note can have been deleted in another tab.
+      const pending = changedNotes();
+      const byId = new Map(remote.annotations.map(a => [a.id, a]));
+      for (const a of pending.previous) byId.set(a.id, a);
+      savedNotes = structuredClone([...byId.values()]);
+      for (const a of pending.previous) byId.delete(a.id);
+      for (const a of pending.changes) {
+        if (!byId.has(a.id)) byId.set(a.id, a);
       }
-
-      updateCounts();
-      renderDrawerList();
+      reindexAnnotationBlocks();
+      displayNotes([...byId.values()], draftApplied);
+      syncEndpoint = api + "annotations";
+      annotationsSynced = !pending.previous.length && !pending.changes.length;
+      cacheAnnotations();
+      if (!annotationsSynced) await pushToSync("PUT");
     }
 
     function loadVoiceConfig() {
@@ -773,28 +818,27 @@
 
     function loadAnnotations() {
       try {
-        const raw = window.localStorage.getItem(STORAGE_KEY);
-        if (!raw) return [];
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : [];
-      } catch (_) {
-        return [];
-      }
+        const parsed = JSON.parse(readReviewCache(STORAGE_KEY));
+        if (Array.isArray(parsed)) return { annotations: parsed, previous: [] };
+        if (Array.isArray(parsed?.annotations) && (!parsed.previous || Array.isArray(parsed.previous))) return parsed;
+      } catch (_) {}
+      return { annotations: [] };
     }
 
     function cacheAnnotations() {
       try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(annotations));
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ annotations, previous: annotationsSynced ? undefined : savedNotes }));
       } catch (_) {
-        // Ignore storage quota / privacy mode errors
+        if (!syncEndpoint) showToast("Could not save annotations in this browser");
       }
       updateCounts();
       renderDrawerList();
     }
 
     function saveAnnotations() {
+      annotationsSynced = false;
       cacheAnnotations();
-      if (syncEndpoint) pushToSync("PUT");
+      pushToSync("PUT");
     }
 
     function isIgnoredTextNode(node) {
@@ -1200,7 +1244,7 @@
         } else if (ev.key === "Enter" && !ev.shiftKey) {
           // Pressing Enter splits the paragraph cleanly right at the caret!
           const parentP = span.closest ? span.closest("p.numbered-para") : null;
-          if (parentP) {
+          if (parentP && !readOnlyBlocks.has(parentP)) {
             ev.preventDefault();
             span.removeEventListener("keydown", onKeyDown);
             const sel = window.getSelection();
@@ -1215,7 +1259,8 @@
             bar.remove();
             activeInlineEdit = null;
             if (splitPos >= 0) {
-              splitParagraphAtOffset(parentP, splitPos);
+              const range = rangeFromOffsets(parentP, splitPos, splitPos);
+              if (range) splitParagraphAtCaret(parentP, range);
             }
           } else {
             ev.preventDefault();
@@ -1378,10 +1423,10 @@
         } else {
           lines.push("- " + tag + ' > "' + (a.quote || "").replace(/"/g, "'") + '"');
         }
-        lines.push("  - ID: `" + a.id + "` · " + (a.resolved ? "Resolved" : "Open"));
         if (a.note) {
           lines.push("  - Comment: " + a.note.replace(/\n+/g, " "));
         }
+        lines.push("  - ID: `" + a.id + "` · " + (a.resolved ? "Resolved" : "Open"));
       });
       return lines.join("\n");
     }
@@ -1701,8 +1746,16 @@
       function isSafeHref(href) {
         const s = String(href || "").trim();
         if (!s) return false;
-        if (/^(?:https?:\/\/|mailto:|#|\/|\.\.?\/)/i.test(s)) return true;
-        return false;
+        try {
+          return /^(https?:|mailto:)$/.test(new URL(s, document.baseURI).protocol);
+        } catch {
+          return false;
+        }
+      }
+
+      function supportedImage(img) {
+        return isSafeHref(img.getAttribute("src")) && img.getAttributeNames().every(name =>
+          /^(src|alt|title|width|height|loading|decoding|class|id|aria-label|aria-hidden|referrerpolicy)$/.test(name));
       }
 
       function sanitizeInlineHtml(root) {
@@ -1731,11 +1784,13 @@
             return "<br>";
           }
           const tag = node.tagName.toLowerCase();
+          if (tag === "img") return supportedImage(node) ? node.outerHTML : "";
           let inner = Array.from(node.childNodes).map(walk).join("");
           if (node !== root && (tag === "div" || tag === "p")) {
             return inner ? "<br>" + inner : "";
           }
           if (!inner) return "";
+          if (tag === "sup" || tag === "sub") return "<" + tag + ">" + inner + "</" + tag + ">";
           if (tag === "strong" || tag === "b") return "<strong>" + inner + "</strong>";
           if (tag === "em" || tag === "i") return "<em>" + inner + "</em>";
           if (tag === "u") return "<u>" + inner + "</u>";
@@ -1784,6 +1839,7 @@
           if (node.nodeType !== Node.ELEMENT_NODE) return "";
           const tag = node.tagName.toLowerCase();
           if (tag === "br") return "\n";
+          if (tag === "img" || tag === "sup" || tag === "sub") return node.outerHTML;
           const inner = Array.from(node.childNodes).map(walk).join("");
           if (!inner) return "";
           if (tag === "strong" || tag === "b") return "**" + inner + "**";
@@ -2040,12 +2096,12 @@
 
       function resolveAnchorNode(anchorType, anchorKey, splitIndex) {
         if (anchorType === "heading" || anchorType === "section") {
-          return anchorKey ? document.getElementById(anchorKey) : null;
+          const heading = document.getElementById(anchorKey);
+          return heading?.tagName === "H2" ? heading : null;
         }
         if (anchorType === "orig-split") {
           const splits = Array.from(main.querySelectorAll('p.user-split-para[data-split-of="' + anchorKey + '"]'));
-          if (splits.length) return splits[Math.min(Math.max(0, Number(splitIndex || 0)), splits.length - 1)];
-          return main.querySelector('p[data-orig-key="' + anchorKey + '"]');
+          return splits[Number(splitIndex || 0)];
         }
         if (anchorType === "insert") {
           return main.querySelector('p.user-inserted-para[data-insert-id="' + anchorKey + '"]');
@@ -2086,20 +2142,9 @@
           splitIndex: anchor.splitIndex,
           position: pos,
         });
-        if (targetEl && targetEl.parentNode === main) {
-          if (pos === "before") main.insertBefore(h, targetEl);
-          else main.insertBefore(h, targetEl.nextSibling);
-        } else if (targetEl && targetEl.parentNode) {
-          const topBlock = targetEl.closest ? targetEl.closest(".article-main > *") : null;
-          if (topBlock && topBlock.parentNode === main) {
-            if (pos === "before") main.insertBefore(h, topBlock);
-            else main.insertBefore(h, topBlock.nextSibling);
-          } else {
-            main.appendChild(h);
-          }
-        } else {
-          main.appendChild(h);
-        }
+        const parent = targetEl?.parentNode || main;
+        if (anchor.anchorType === "heading" && pos === "after") targetEl = afterFigures(targetEl);
+        parent.insertBefore(h, pos === "before" ? targetEl : targetEl?.nextSibling || null);
 
         // Also place a starter editable paragraph directly beneath the new section heading
         const insId = "ins-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
@@ -2109,7 +2154,7 @@
           anchorKey: h.id,
           position: "after",
         });
-        main.insertBefore(bodyP, h.nextSibling);
+        parent.insertBefore(bodyP, h.nextSibling);
 
         if (focusNow && !freeEditMode) {
           setFreeEditMode(true);
@@ -2126,14 +2171,8 @@
           h.spellcheck = true;
           lastFocusedEditable = null;
           lastFocusedHeading = h;
-          const focusNewSec = () => {
-            if (!document.contains(h)) return;
-            h.focus();
-            placeCaretAtStart(h);
-          };
-          focusNewSec();
-          requestAnimationFrame(focusNewSec);
-          setTimeout(focusNewSec, 25);
+          h.focus();
+          placeCaretAtStart(h);
           try {
             h.scrollIntoView({ behavior: "smooth", block: "center" });
           } catch (_) {}
@@ -2204,6 +2243,7 @@
           np.dataset.insertId = meta.insertId;
           np.dataset.anchorType = (meta && meta.anchorType) || "orig";
           np.dataset.anchorKey = meta.anchorKey || "";
+          np.dataset.splitIndex = String(meta.splitIndex || 0);
           np.dataset.insertPos = meta.position || "after";
         }
         if (meta && typeof meta.html === "string" && meta.html.trim()) {
@@ -2230,6 +2270,11 @@
         return "orig-1";
       }
 
+      function afterFigures(heading) {
+        while (heading.nextElementSibling?.tagName === "FIGURE") heading = heading.nextElementSibling;
+        return heading;
+      }
+
       function insertNewParagraphNear(targetEl, position, focusNow) {
         let np;
         if (targetEl && targetEl.tagName === "H2" && targetEl.id) {
@@ -2241,7 +2286,7 @@
             position: position || "after",
           });
           if (position === "before") targetEl.parentNode.insertBefore(np, targetEl);
-          else targetEl.parentNode.insertBefore(np, targetEl.nextSibling);
+          else targetEl.parentNode.insertBefore(np, afterFigures(targetEl).nextSibling);
         } else if (targetEl && targetEl.classList && targetEl.classList.contains("user-inserted-para")) {
           const insId = "ins-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
           np = createAddedParagraph("", {
@@ -2255,7 +2300,7 @@
         } else {
           const anchorKey = getAnchorOrigKey(targetEl);
           if (
-            (position === "after" && (targetEl.dataset.origKey || targetEl.dataset.splitOf)) ||
+            (position === "after" && !readOnlyBlocks.has(targetEl) && (targetEl.dataset.origKey || targetEl.dataset.splitOf)) ||
             (position === "before" && targetEl.dataset.splitOf)
           ) {
             np = createAddedParagraph("", { splitOf: anchorKey });
@@ -2283,14 +2328,8 @@
           np.spellcheck = true;
           lastFocusedEditable = np;
           lastFocusedHeading = null;
-          const focusNew = () => {
-            if (!document.contains(np)) return;
-            np.focus();
-            placeCaretAtStart(np);
-          };
-          focusNew();
-          requestAnimationFrame(focusNew);
-          setTimeout(focusNew, 20);
+          np.focus();
+          placeCaretAtStart(np);
           try {
             np.scrollIntoView({ behavior: "smooth", block: "nearest" });
           } catch (_) {}
@@ -2303,13 +2342,8 @@
       function restoreDraftSnapshot(snap) {
         draftState = JSON.parse(JSON.stringify(snap));
         applyDraftToDom();
-        try {
-          window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draftState));
-        } catch (_) {}
         restoreBatch(annotations);
-        updateCounts();
-        renderDrawerList();
-        if (draftSyncEndpoint) pushDraftToSync("PUT");
+        saveDraft();
       }
 
       function restoreDeletedParagraph(origKey) {
@@ -2342,7 +2376,7 @@
             ).filter((sp) => !delSet.has(sp));
             if (survivingSplits.length > 0) {
               const promoted = survivingSplits[0];
-              setParagraphPlainText(p, getParagraphVisibleText(promoted));
+              setElementFormattedHtml(p, sanitizeInlineHtml(promoted));
               p.dataset.freeEdited = "1";
               p.classList.add("user-draft-changed");
               promoted.remove();
@@ -2432,21 +2466,30 @@
         } catch (_) {}
       }
 
+      // Keep source blocks with unsupported inline content out of the lossy text editor.
+      const readOnlyBlocks = new WeakSet();
+      for (const el of document.querySelectorAll("p,h1,h2,.article-deck")) {
+        if (el.querySelector("math,svg,video,audio,picture,iframe,object,canvas,script,style,input,select,textarea") ||
+            Array.from(el.querySelectorAll("img")).some(img => !supportedImage(img))) readOnlyBlocks.add(el);
+      }
+      const sourceEditHint = "This block has embedded content. Edit it in the source file.";
+
       function refreshParagraphChrome() {
         const paras = renumberParagraphs();
         paras.forEach((p) => {
           ensureParaHoverTools(p);
           syncEmptyAttr(p);
-          if (freeEditMode) {
+          if (freeEditMode && !readOnlyBlocks.has(p)) {
             p.contentEditable = "true";
+            p.spellcheck = true;
             ensureEditableSlot(p);
           } else if (!p.querySelector(".user-inline-edit.is-editing")) {
             p.removeAttribute("contenteditable");
           }
         });
-        Array.from(main.querySelectorAll("h2[id]")).forEach((h) => {
-          ensureSectionHoverTools(h);
-          if (freeEditMode) {
+        getFreeEditableHeadings().forEach((h) => {
+          if (h.tagName === "H2") ensureSectionHoverTools(h);
+          if (freeEditMode && !readOnlyBlocks.has(h)) {
             h.contentEditable = "true";
             h.spellcheck = true;
           } else {
@@ -2457,8 +2500,9 @@
         reindexAnnotationBlocks();
       }
 
-      const heroTitleEl = document.querySelector(".editorial-hero h1") || main.querySelector("h1");
-      const heroSubtitleEl = document.querySelector(".editorial-hero .article-deck") || main.querySelector(".article-deck");
+      const hero = document.querySelector(".editorial-hero, .article-hero");
+      const heroTitleEl = main.querySelector("h1") || hero?.querySelector("h1") || document.querySelector("body > h1");
+      const heroSubtitleEl = main.querySelector(".article-deck") || hero?.querySelector(".article-deck");
       const ORIG_HERO_META = {
         titleHtml: heroTitleEl ? heroTitleEl.innerHTML : "",
         titleSanitized: heroTitleEl ? sanitizeInlineHtml(heroTitleEl) : "",
@@ -2469,9 +2513,11 @@
       };
       const ORIG_HEADING_TEXT = new Map();
       const ORIG_HEADING_HTML = new Map();
-      Array.from(main.querySelectorAll("h2[id]")).forEach((h) => {
+      Array.from(main.querySelectorAll("h2")).forEach((h, i) => {
+        const key = "galley-h2-" + (i + 1);
+        if (!h.id && !document.getElementById(key)) h.id = key;
         ORIG_HEADING_TEXT.set(h.id, getParagraphVisibleText(h));
-        ORIG_HEADING_HTML.set(h.id, sanitizeInlineHtml(h));
+        ORIG_HEADING_HTML.set(h.id, h.innerHTML);
       });
 
       function syncTocHeading(id, txt) {
@@ -2481,13 +2527,14 @@
       }
 
       function getFreeEditableHeadings() {
-        const list = Array.from(main.querySelectorAll("h1, h2"));
+        const list = Array.from(main.querySelectorAll("h2[id]"));
         if (heroTitleEl && !list.includes(heroTitleEl)) list.unshift(heroTitleEl);
         if (heroSubtitleEl && !list.includes(heroSubtitleEl)) list.push(heroSubtitleEl);
         return list;
       }
 
       function setFreeEditMode(on) {
+        if (on && draftConflict) return showToast(draftConflict);
         freeEditMode = Boolean(on);
         try {
           window.localStorage.setItem(EDIT_MODE_KEY, freeEditMode ? "1" : "0");
@@ -2508,34 +2555,14 @@
         } else if (typeof hideFormatToolbar === "function") {
           hideFormatToolbar();
         }
-        const paras = renumberParagraphs();
-        paras.forEach((p) => {
-          ensureParaHoverTools(p);
-          syncEmptyAttr(p);
-          if (freeEditMode) {
-            p.contentEditable = "true";
-            p.spellcheck = true;
-            ensureEditableSlot(p);
-          } else {
-            p.removeAttribute("contenteditable");
-          }
-        });
-        getFreeEditableHeadings().forEach((h) => {
-          if (h.tagName === "H2") ensureSectionHoverTools(h);
-          if (freeEditMode) {
-            h.contentEditable = "true";
-            h.spellcheck = true;
-          } else {
-            h.removeAttribute("contenteditable");
-          }
-        });
-        rebuildInsertSlots();
+        refreshParagraphChrome();
         if (!freeEditMode) {
           captureDraftFromDom();
         }
       }
 
-      function captureDraftFromDom() {
+      function captureDraftFromDom(keepalive = false) {
+        if (draftConflict) return showToast(draftConflict);
         const nextMeta = {};
         if (heroTitleEl) {
           const curTitle = getParagraphVisibleText(heroTitleEl);
@@ -2544,6 +2571,7 @@
             nextMeta.title = curTitle;
             if (curTitleHtml && curTitleHtml !== escapeHtmlStr(curTitle)) nextMeta.titleHtml = curTitleHtml;
             nextMeta.originalTitle = ORIG_HERO_META.titleText;
+            nextMeta.originalTitleHtml = ORIG_HERO_META.titleHtml;
             heroTitleEl.classList.add("user-draft-changed");
           } else {
             heroTitleEl.classList.remove("user-draft-changed");
@@ -2556,6 +2584,7 @@
             nextMeta.subtitle = curSub;
             if (curSubHtml && curSubHtml !== escapeHtmlStr(curSub)) nextMeta.subtitleHtml = curSubHtml;
             nextMeta.originalSubtitle = ORIG_HERO_META.subtitleText;
+            nextMeta.originalSubtitleHtml = ORIG_HERO_META.subtitleHtml;
             heroSubtitleEl.classList.add("user-draft-changed");
           } else {
             heroSubtitleEl.classList.remove("user-draft-changed");
@@ -2569,8 +2598,8 @@
           const origHtml = ORIG_HEADING_HTML.get(id) || "";
           const curH = getParagraphVisibleText(h);
           const curHtml = sanitizeInlineHtml(h);
-          if (curH && (curH !== origH || curHtml !== origHtml)) {
-            const rec = { text: curH, originalText: origH };
+          if (curH && (curH !== origH || curHtml !== sanitizeHtmlString(origHtml))) {
+            const rec = { text: curH, originalText: origH, originalHtml: origHtml };
             if (curHtml && curHtml !== escapeHtmlStr(curH)) rec.html = curHtml;
             nextHeadings[id] = rec;
             h.classList.add("user-draft-changed");
@@ -2581,20 +2610,37 @@
           }
         });
 
-        const nextSections = Array.from(main.querySelectorAll("h2.user-added-section")).map((h) => {
-          const txt = getParagraphVisibleText(h);
-          const html = sanitizeInlineHtml(h);
+        // Deleting or splitting an earlier paragraph can change an addition's anchor.
+        function captureAddition(el) {
+          const text = getParagraphVisibleText(el);
+          const html = sanitizeInlineHtml(el);
+          let prev = el.previousElementSibling;
+          while (prev?.matches(".edit-insert-slot")) prev = prev.previousElementSibling;
+          let heading = prev;
+          while (heading?.tagName === "FIGURE") heading = heading.previousElementSibling;
+          if (heading?.tagName === "H2") prev = heading;
           const rec = {
-            id: h.id,
-            text: txt,
-            anchorType: h.dataset.anchorType || "orig",
-            anchorKey: h.dataset.anchorKey || "orig-1",
-            splitIndex: Number(h.dataset.splitIndex || 0),
-            position: h.dataset.insertPos || "after",
+            id: el.dataset.insertId || el.id,
+            text,
+            anchorType: el.dataset.anchorType || "orig",
+            anchorKey: el.dataset.anchorKey || "orig-1",
+            splitIndex: Number(el.dataset.splitIndex || 0),
+            position: el.dataset.insertPos || "after",
           };
-          if (html && html !== escapeHtmlStr(txt)) rec.html = html;
+          if (prev?.matches("h2[id], p[data-orig-key], p[data-split-of], p[data-insert-id]")) {
+            Object.assign(rec, describeAnchor(prev), { position: "after" });
+          } else if (!prev) {
+            let next = el.nextElementSibling;
+            while (next?.matches(".edit-insert-slot, .user-draft-added")) next = next.nextElementSibling;
+            if (next?.matches("h2[id], p[data-orig-key]")) Object.assign(rec, describeAnchor(next), { position: "before" });
+          }
+          if (rec.anchorType === "orig") rec.anchorText = getOrigCleanText(rec.anchorKey);
+          if (rec.anchorType === "heading" && rec.anchorKey.startsWith("galley-h2-")) rec.anchorText = ORIG_HEADING_TEXT.get(rec.anchorKey);
+          if (html && html !== escapeHtmlStr(text)) rec.html = html;
           return rec;
-        });
+        }
+        const nextSections = Array.from(main.querySelectorAll("h2.user-added-section"), captureAddition);
+        const nextInserts = Array.from(main.querySelectorAll("p.user-inserted-para"), captureAddition);
 
         const nextBlocks = {};
         const origParas = Array.from(main.querySelectorAll("p[data-orig-key]"));
@@ -2602,16 +2648,17 @@
           const key = p.dataset.origKey;
           const origTxt = getOrigCleanText(key);
           const origHtml = getOrigSanitizedHtml(key);
+          const originalHtml = ORIG_PARA_HTML.get(key);
           const prevRec = draftState.blocks && draftState.blocks[key];
           if (p.classList.contains("user-draft-hidden")) {
-            nextBlocks[key] = prevRec && (prevRec.deleted || prevRec.mergedInto)
-              ? prevRec
-              : { origKey: key, paraNum: Number(p.dataset.para || 0), originalText: origTxt, deleted: true };
+            nextBlocks[key] = { origKey: key, paraNum: prevRec?.paraNum ?? Number(p.dataset.para || 0), originalText: origTxt, originalHtml,
+              ...(prevRec?.mergedInto ? { mergedInto: prevRec.mergedInto } : { deleted: true }) };
             return;
           }
+          if (readOnlyBlocks.has(p)) return;
           // Collect any split paragraphs attached to this origKey
           const splits = Array.from(main.querySelectorAll('p.user-split-para[data-split-of="' + key + '"]'));
-          const allEls = [p, ...splits].filter((el, i) => i === 0 || getParagraphVisibleText(el).length > 0);
+          const allEls = [p, ...splits].filter((el, i) => i === 0 || getParagraphVisibleText(el) || el.querySelector("img"));
           const allTexts = allEls.map((el) => getParagraphVisibleText(el));
           const allHtmls = allEls.map((el) => sanitizeInlineHtml(el));
           const curTxt = allTexts[0] || "";
@@ -2629,6 +2676,7 @@
               origKey: key,
               paraNum: Number(p.dataset.para || 0),
               originalText: origTxt,
+              originalHtml,
               paragraphs: allTexts,
             };
             if (allHtmls.some((hStr, i) => hStr && hStr !== escapeHtmlStr(allTexts[i]))) {
@@ -2639,20 +2687,6 @@
             p.classList.remove("user-draft-changed");
           }
         });
-
-        const nextInserts = Array.from(main.querySelectorAll("p.user-inserted-para")).map((ip) => {
-          const txt = getParagraphVisibleText(ip);
-          const html = sanitizeInlineHtml(ip);
-          const rec = {
-            id: ip.dataset.insertId,
-            anchorType: ip.dataset.anchorType || "orig",
-            anchorKey: ip.dataset.anchorKey || "orig-1",
-            position: ip.dataset.insertPos || "after",
-            text: txt,
-          };
-          if (html && html !== escapeHtmlStr(txt)) rec.html = html;
-          return rec;
-        }).filter((item) => item.text.length > 0 || item.anchorType === "section");
 
         const visibleTexts = getVisibleParagraphs().map((p) => getParagraphVisibleText(p));
 
@@ -2666,13 +2700,7 @@
           inserts: nextInserts,
           snapshotParagraphs: visibleTexts,
         };
-
-        try {
-          window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draftState));
-        } catch (_) {}
-        updateCounts();
-        renderDrawerList();
-        if (draftSyncEndpoint) pushDraftToSync("PUT");
+        saveDraft(keepalive);
       }
 
       function scheduleDraftSave() {
@@ -2684,8 +2712,26 @@
       }
 
       function applyDraftToDom() {
+        draftConflict = "";
+        const normTxt = (s) => String(s || "").replace(/\s+/g, " ").trim();
+        const hMap = draftState.headings || {};
+        for (const [id, rec] of Object.entries(hMap)) {
+          if (!ORIG_HEADING_TEXT.has(id) || (rec.originalHtml !== undefined && ORIG_HEADING_HTML.get(id) !== rec.originalHtml) ||
+              (typeof rec.originalText === "string" &&
+              normTxt(ORIG_HEADING_TEXT.get(id)) !== normTxt(rec.originalText))) {
+            draftConflict = "A saved heading changed. Reconcile the draft before editing.";
+            return showToast(draftConflict);
+          }
+        }
         // Restore edited title & subtitle if present in saved draft
         const meta = draftState.meta || {};
+        if ((meta.originalTitleHtml !== undefined && meta.originalTitleHtml !== ORIG_HERO_META.titleHtml) ||
+            (meta.originalSubtitleHtml !== undefined && meta.originalSubtitleHtml !== ORIG_HERO_META.subtitleHtml) ||
+            (typeof meta.originalTitle === "string" && (!heroTitleEl || normTxt(meta.originalTitle) !== normTxt(ORIG_HERO_META.titleText))) ||
+            (typeof meta.originalSubtitle === "string" && (!heroSubtitleEl || normTxt(meta.originalSubtitle) !== normTxt(ORIG_HERO_META.subtitleText)))) {
+          draftConflict = "A saved title or subtitle changed. Reconcile the draft before editing.";
+          return showToast(draftConflict);
+        }
         if (heroTitleEl) {
           if (typeof meta.titleHtml === "string" && meta.titleHtml.trim()) {
             setElementFormattedHtml(heroTitleEl, meta.titleHtml);
@@ -2715,7 +2761,6 @@
         main.querySelectorAll(".edit-insert-slot, h2.user-added-section, p.user-split-para, p.user-inserted-para").forEach((el) => el.remove());
 
         // Restore edited built-in section headings (h2)
-        const hMap = draftState.headings || {};
         Array.from(main.querySelectorAll("h2[id]")).forEach((h) => {
           const rec = hMap[h.id];
           delete h.dataset.empty;
@@ -2726,15 +2771,16 @@
             setParagraphPlainText(h, rec.text.trim());
             h.classList.add("user-draft-changed");
           } else if (ORIG_HEADING_HTML.has(h.id)) {
-            setElementFormattedHtml(h, ORIG_HEADING_HTML.get(h.id));
+            h.innerHTML = ORIG_HEADING_HTML.get(h.id);
             h.classList.remove("user-draft-changed");
           }
           ensureSectionHoverTools(h);
         });
 
-        const normTxt = (s) => String(s || "").replace(/\s+/g, " ").trim();
         const bMap = draftState.blocks || {};
         const origParaList = Array.from(main.querySelectorAll("p[data-orig-key]"));
+        const targeted = new Set();
+        const relocated = new Map();
         origParaList.forEach((p) => {
           const k = p.dataset.origKey;
           if (!bMap[k] && (p.classList.contains("user-draft-hidden") || p.classList.contains("user-draft-changed"))) {
@@ -2744,22 +2790,37 @@
             if (typeof origHtml === "string") p.innerHTML = origHtml;
           }
         });
-        Object.keys(bMap).forEach((origKey) => {
-          const rec = bMap[origKey];
-          if (!rec) return;
-          let p = main.querySelector('p[data-orig-key="' + origKey + '"]');
-          const recOrig = normTxt(rec.originalText);
-          // Guard against positional orig-N drift if HTML paragraphs above were added/removed
-          if (recOrig && (!p || normTxt(getOrigCleanText(p.dataset.origKey)) !== recOrig)) {
-            const byText = origParaList.find((cand) => normTxt(getOrigCleanText(cand.dataset.origKey)) === recOrig);
-            if (byText) p = byText;
-            else if (rec.deleted || rec.mergedInto) return;
+        const refs = new Map(Object.entries(bMap));
+        let pending = [...draftState.sections, ...draftState.inserts];
+        for (const item of pending) {
+          if (item.anchorType === "heading" && item.anchorText !== undefined && ORIG_HEADING_TEXT.get(item.anchorKey) !== item.anchorText) {
+            draftConflict = "A saved heading changed. Reconcile the draft before editing.";
+            return showToast(draftConflict);
           }
-          if (!p) return;
+          if (item.anchorType === "orig" && item.anchorKey && item.anchorText !== undefined && !refs.has(item.anchorKey)) {
+            refs.set(item.anchorKey, { originalText: item.anchorText });
+          }
+        }
+        for (const [origKey, rec] of refs) {
+          let p = main.querySelector('p[data-orig-key="' + origKey + '"]');
+          const matchesSource = el => rec.originalHtml !== undefined
+            ? ORIG_PARA_HTML.get(el.dataset.origKey) === rec.originalHtml
+            : getOrigCleanText(el.dataset.origKey) === normTxt(rec.originalText);
+          if ((rec.originalText !== undefined || rec.originalHtml !== undefined) && (!p || !matchesSource(p))) {
+            const matches = origParaList.filter(matchesSource);
+            p = matches.length === 1 ? matches[0] : null;
+          }
+          if (!p || targeted.has(p)) {
+            draftConflict = "A saved paragraph changed or is ambiguous. Reconcile the draft before editing.";
+            return showToast(draftConflict);
+          }
+          targeted.add(p);
           const targetKey = p.dataset.origKey || origKey;
+          relocated.set(origKey, targetKey);
+          if (!bMap[origKey]) continue;
           if (rec.deleted || rec.mergedInto) {
             p.classList.add("user-draft-hidden");
-            return;
+            continue;
           }
           p.classList.remove("user-draft-hidden");
           const list = Array.isArray(rec.paragraphs) && rec.paragraphs.length ? rec.paragraphs : [rec.text || ""];
@@ -2780,70 +2841,43 @@
             cursor.parentNode.insertBefore(sp, cursor.nextSibling);
             cursor = sp;
           }
-        });
+        }
 
-        // Restore user-added sections in order (reconciling any section already promoted to a built-in <h2>)
-        const builtInHeadingByText = new Map();
-        Array.from(main.querySelectorAll("h2[id]:not(.user-added-section)")).forEach((bh) => {
-          const key = normTxt(getParagraphVisibleText(bh)).toLowerCase();
-          if (key && !builtInHeadingByText.has(key)) builtInHeadingByText.set(key, bh.id);
-        });
-        const promotedSectionMap = new Map();
-        (draftState.sections || []).forEach((sec) => {
-          if (!sec || !sec.id) return;
-          const secKey = normTxt(sec.text).toLowerCase();
-          if (secKey && builtInHeadingByText.has(secKey)) {
-            promotedSectionMap.set(sec.id, builtInHeadingByText.get(secKey));
-            return;
-          }
-          const anchor = resolveAnchorNode(sec.anchorType || "orig", sec.anchorKey || "orig-1", sec.splitIndex || 0);
-          const h = createAddedSection(sec.text || "", sec.html || "", sec);
-          if (anchor && anchor.parentNode === main) {
-            if (sec.position === "before") main.insertBefore(h, anchor);
-            else main.insertBefore(h, anchor.nextSibling);
-          } else {
-            main.appendChild(h);
-          }
-        });
+        // Sections and inserts can anchor to one another, in either order.
+        const sections = new Set(draftState.sections);
+        const tails = new Map();
+        while (pending.length) {
+          const remaining = pending.filter(item => {
+            const section = sections.has(item);
+            const existing = section && document.getElementById(item.id);
+            if (existing) return !main.contains(existing) || existing.tagName !== "H2" ||
+              normTxt(getParagraphVisibleText(existing)) !== normTxt(item.text);
+            const anchorKey = relocated.get(item.anchorKey) || item.anchorKey;
+            const anchor = resolveAnchorNode(item.anchorType, anchorKey, item.splitIndex);
+            if (!anchor || !main.contains(anchor)) return true;
 
-        // Restore standalone inserted paragraphs (anchored to sections, headings, or orig paragraphs)
-        const insertTails = new Map();
-        (draftState.inserts || []).forEach((ins) => {
-          if (!ins || !ins.anchorKey) return;
-          let aType = ins.anchorType || "orig";
-          let aKey = ins.anchorKey;
-          if (aType === "section" && promotedSectionMap.has(aKey)) {
-            aType = "heading";
-            aKey = promotedSectionMap.get(aKey);
-          }
-          const anchor = resolveAnchorNode(aType, aKey, 0);
-          if (!anchor || !anchor.parentNode) return;
-          const ip = createAddedParagraph(ins.text || "", {
-            insertId: ins.id || "ins-" + Math.random().toString(36).slice(2, 8),
-            anchorType: aType,
-            anchorKey: aKey,
-            position: ins.position || "after",
-            html: ins.html || "",
-          });
-          const chainKey = aType + ":" + aKey + ":" + (ins.position || "after");
-          if (ins.position === "before") {
-            anchor.parentNode.insertBefore(ip, anchor);
-          } else {
-            let tail = insertTails.get(chainKey) || anchor;
-            if (aType === "orig" && !insertTails.has(chainKey)) {
-              while (tail.nextElementSibling && tail.nextElementSibling.dataset && tail.nextElementSibling.dataset.splitOf === aKey) {
-                tail = tail.nextElementSibling;
-              }
-            } else if (aType === "heading" && !insertTails.has(chainKey)) {
-              // Keep leading figures directly after a section heading above inserted body paragraphs
-              while (tail.nextElementSibling && tail.nextElementSibling.tagName === "FIGURE") {
-                tail = tail.nextElementSibling;
-              }
+            const el = section
+              ? createAddedSection(item.text || "", item.html || "", { ...item, anchorKey })
+              : createAddedParagraph(item.text || "", { ...item, anchorKey, insertId: item.id });
+            if (item.position === "before") {
+              anchor.parentNode.insertBefore(el, anchor);
+            } else {
+              let tail = tails.get(anchor) || anchor;
+              if (item.anchorType === "heading") tail = afterFigures(tail);
+              tail.parentNode.insertBefore(el, tail.nextSibling);
+              tails.set(anchor, el);
             }
-            tail.parentNode.insertBefore(ip, tail.nextSibling);
-            insertTails.set(chainKey, ip);
+            return false;
+          });
+          if (remaining.length === pending.length) {
+            if (remaining.some(item => item.text || item.html)) {
+              draftConflict = "A saved section or paragraph lost its anchor. Reconcile the draft before editing.";
+              showToast(draftConflict);
+            }
+            break;
           }
-        });
+          pending = remaining;
+        }
 
         refreshParagraphChrome();
         rebuildTocList();
@@ -2851,6 +2885,7 @@
 
       function revertAllDraftEdits() {
         if (freeEditMode) setFreeEditMode(false);
+        draftConflict = "";
         if (heroTitleEl && typeof ORIG_HERO_META.titleHtml === "string") {
           heroTitleEl.innerHTML = ORIG_HERO_META.titleHtml;
           heroTitleEl.classList.remove("user-draft-changed");
@@ -2862,7 +2897,7 @@
         main.querySelectorAll("h2.user-added-section, p.user-split-para, p.user-inserted-para").forEach((el) => el.remove());
         Array.from(main.querySelectorAll("h2[id]")).forEach((h) => {
           if (ORIG_HEADING_HTML.has(h.id)) {
-            setElementFormattedHtml(h, ORIG_HEADING_HTML.get(h.id));
+            h.innerHTML = ORIG_HEADING_HTML.get(h.id);
             h.classList.remove("user-draft-changed");
           }
         });
@@ -2875,15 +2910,11 @@
           }
         });
         draftState = { version: 1, updatedAt: Date.now(), meta: {}, headings: {}, sections: [], blocks: {}, inserts: [], snapshotParagraphs: [] };
-        try {
-          window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draftState));
-        } catch (_) {}
+
         refreshParagraphChrome();
         rebuildTocList();
         restoreBatch(annotations);
-        updateCounts();
-        renderDrawerList();
-        if (draftSyncEndpoint) pushDraftToSync("PUT");
+        saveDraft();
         showToast("Reverted free-form page edits (notes preserved)");
       }
 
@@ -2915,6 +2946,10 @@
         closeMenus();
         cancelActiveInlineEdit();
         closeMultiEditor();
+        if (paras.some(p => readOnlyBlocks.has(p))) return showToast(sourceEditHint);
+        if (paras.some(p => p.querySelector("img,sup,sub,a:not(.para-num)"))) {
+          return showToast("Use Edit Page to preserve the formatting in this selection.");
+        }
 
         const firstP = paras[0];
         const lastP = paras[paras.length - 1];
@@ -3098,7 +3133,7 @@
           btnEdit.addEventListener("click", () => {
             closeMenus();
             if (!freeEditMode) setFreeEditMode(true);
-            el.contentEditable = "true";
+            if (el.contentEditable !== "true") return showToast(draftConflict || sourceEditHint);
             el.focus();
             placeCaretAtEnd(el);
             showToast("Editing " + kind + " \u2014 changes sync automatically");
@@ -3176,7 +3211,8 @@
         if (h) {
           const curH = getParagraphVisibleText(h);
           if (!curH && h.dataset.userSection !== "1" && ORIG_HEADING_HTML.has(h.id)) {
-            setElementFormattedHtml(h, ORIG_HEADING_HTML.get(h.id));
+            h.innerHTML = ORIG_HEADING_HTML.get(h.id);
+            ensureSectionHoverTools(h);
             delete h.dataset.empty;
             syncTocHeading(h.id, ORIG_HEADING_TEXT.get(h.id));
             showToast("Heading restored (built-in headings cannot be empty)");
@@ -3196,14 +3232,13 @@
         }
       });
 
-      function flushPendingDraftNow() {
+      function flushPendingDraftNow(keepalive = true) {
         if (!draftSaveTimer) return;
         clearTimeout(draftSaveTimer);
         draftSaveTimer = null;
-        captureDraftFromDom();
-        if (draftSyncEndpoint) pushDraftToSync("PUT", true);
+        captureDraftFromDom(keepalive);
       }
-      window.addEventListener("beforeunload", flushPendingDraftNow);
+      window.addEventListener("beforeunload", () => flushPendingDraftNow());
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "hidden") flushPendingDraftNow();
       });
@@ -3350,37 +3385,6 @@
         return np;
       }
 
-      function splitParagraphAtOffset(p, splitPos) {
-        const fullText = getCleanText(p);
-        const safePos = Math.max(0, Math.min(splitPos, fullText.length));
-        const headText = fullText.slice(0, safePos).replace(/\s+/g, " ").trim();
-        const tailText = fullText.slice(safePos).replace(/\s+/g, " ").trim();
-
-        setParagraphPlainText(p, headText);
-        p.dataset.freeEdited = "1";
-        if (p.dataset.origKey) p.classList.add("user-draft-changed");
-
-        const anchorKey = getAnchorOrigKey(p);
-        const np = createAddedParagraph(tailText, { splitOf: anchorKey });
-        p.parentNode.insertBefore(np, p.nextSibling);
-
-        if (!freeEditMode) {
-          setFreeEditMode(true);
-        } else {
-          refreshParagraphChrome();
-        }
-        ensureEditableSlot(np);
-        syncEmptyAttr(np);
-        np.contentEditable = "true";
-        np.focus();
-        placeCaretAtStart(np);
-        lastFocusedEditable = np;
-        lastFocusedHeading = null;
-        captureDraftFromDom();
-        showToast("Split into \u00b6" + p.dataset.para + " and \u00b6" + np.dataset.para);
-        return np;
-      }
-
       main.addEventListener("keydown", (e) => {
         if (!freeEditMode) return;
         const h = e.target.closest ? e.target.closest("h2[id]") : null;
@@ -3452,6 +3456,7 @@
             if (idx > 0) {
               e.preventDefault();
               const prevP = vis[idx - 1];
+              if (readOnlyBlocks.has(prevP)) return showToast(sourceEditHint);
               const prevHtml = sanitizeInlineHtml(prevP);
               const curHtml = sanitizeInlineHtml(p);
               const joined = prevHtml && curHtml ? prevHtml + " " + curHtml : prevHtml + curHtml;
@@ -3472,7 +3477,7 @@
       if (!h2El) return;
       cachedSelectionRange = null;
       if (!freeEditMode) setFreeEditMode(true);
-      h2El.contentEditable = "true";
+      if (h2El.contentEditable !== "true") return showToast(draftConflict || sourceEditHint);
       h2El.spellcheck = true;
       lastFocusedEditable = null;
       lastFocusedHeading = h2El;
@@ -3558,7 +3563,7 @@
           } else if (serialized.blockIndex < 0 && firstPara) {
             closeMenus();
             if (!freeEditMode) setFreeEditMode(true);
-            firstPara.contentEditable = "true";
+            if (firstPara.contentEditable !== "true") return showToast(draftConflict || sourceEditHint);
             firstPara.spellcheck = true;
             firstPara.focus();
             placeCaretAtEnd(firstPara);
@@ -4190,11 +4195,13 @@
     });
 
     function updateCounts() {
-      const n = annotations.filter(a => !a.resolved).length;
-      headerBtn.textContent = "Notes (" + n + ")" + (syncReady ? " · Synced" : "");
-      fab.textContent = "\u270E Notes (" + n + ")";
+      const openCount = annotations.filter((a) => !a.resolved).length;
+      const label = openCount ? `Notes (${openCount})` : "Notes";
+      const synced = annotationsSynced && draftSynced && !draftConflict;
+      headerBtn.textContent = label + (synced ? " · Synced" : draftChangedElsewhere || draftConflict ? " · Draft conflict" : "");
+      fab.textContent = "\u270E " + label;
       const titleEl = drawer.querySelector(".ann-drawer-title");
-      if (titleEl) titleEl.textContent = "Annotations (" + n + " open)" + (syncReady ? " · Live Disk Sync" : "");
+      if (titleEl) titleEl.textContent = `Annotations (${openCount} open)` + (synced ? " · Live Disk Sync" : "");
     }
 
     function jumpToAnnotation(annId) {
@@ -4225,7 +4232,7 @@
       const sectionCount = (draftState.sections || []).length;
       const changedCount = Object.keys(draftState.blocks || {}).length;
       const insertedCount = (draftState.inserts || []).length;
-      if (metaCount > 0 || headingCount > 0 || sectionCount > 0 || changedCount > 0 || insertedCount > 0) {
+      if (draftChangedElsewhere || metaCount > 0 || headingCount > 0 || sectionCount > 0 || changedCount > 0 || insertedCount > 0) {
         const parts = [];
         if (metaCount > 0) parts.push(metaCount === 2 ? "title & subtitle" : (metaObj.title ? "title" : "subtitle"));
         if (headingCount > 0) parts.push(headingCount + " heading(s)");
@@ -4235,12 +4242,17 @@
         const draftCard = document.createElement("div");
         draftCard.className = "ann-draft-summary";
         draftCard.innerHTML = `
-          <div><strong>Free-form draft edits:</strong> ${parts.join(", ")}</div>
+          <div>${draftChangedElsewhere ? "The draft changed elsewhere. Copy local edits before reloading the saved draft." :
+            "<strong>Free-form draft edits:</strong> " + parts.join(", ")}</div>
           <div class="ann-draft-summary-actions">
-            <button type="button" class="ann-btn primary copy-draft-md-btn">Copy Draft MD</button>
+            <button type="button" class="ann-btn primary copy-draft-md-btn">Copy Draft ${draftConflict ? "JSON" : "MD"}</button>
             <button type="button" class="ann-btn danger revert-draft-btn">Revert draft</button>
           </div>`;
         draftCard.querySelector(".copy-draft-md-btn").addEventListener("click", async () => {
+          if (draftConflict) {
+            if (await copyText(JSON.stringify(draftState, null, 2))) showToast("Copied draft JSON");
+            return;
+          }
           const headLines = [];
           if (heroTitleEl) headLines.push("# " + htmlToMarkdown(sanitizeInlineHtml(heroTitleEl)));
           if (heroSubtitleEl) headLines.push("> " + htmlToMarkdown(sanitizeInlineHtml(heroSubtitleEl)));
@@ -4262,6 +4274,8 @@
           if (await copyText(md)) showToast("Copied full edited draft Markdown (with headings & formatting)");
         });
         const revBtn = draftCard.querySelector(".revert-draft-btn");
+        let pendingRevertDraftConfirm = false;
+        if (draftChangedElsewhere) revBtn.textContent = "Discard local edits";
         revBtn.addEventListener("click", () => {
           if (!pendingRevertDraftConfirm) {
             pendingRevertDraftConfirm = true;
@@ -4269,6 +4283,12 @@
             return;
           }
           pendingRevertDraftConfirm = false;
+          if (draftChangedElsewhere) {
+            clearTimeout(draftSaveTimer);
+            draftSaveTimer = null;
+            clearPendingDraft();
+            return location.reload();
+          }
           revertAllDraftEdits();
         });
         const deletedBlocks = Object.values(draftState.blocks || {}).filter((b) => b && b.deleted && b.origKey);
@@ -4307,7 +4327,9 @@
         const isAnchored = Boolean(main.querySelector('[data-ann-id="' + ann.id + '"]'));
         card.innerHTML = `
           <div class="ann-card-top">
-            <div><span class="ann-para-badge">${paraLabel}</span> ${isEdit ? '<span class="ann-kind-pill">Edit</span>' : ""}${ann.resolved ? ' <span class="ann-kind-pill">Resolved</span>' : !isAnchored ? ' <span class="ann-orphan-pill" title="Underlying original text was replaced or deleted in Free-Edit draft">Replaced in draft</span>' : ""}</div>
+            <div><span class="ann-para-badge">${paraLabel}</span> ${isEdit ? '<span class="ann-kind-pill">Edit</span>' : ""}
+              ${ann.resolved ? '<span class="ann-kind-pill">Resolved</span>' : ""}
+              ${!isAnchored && !ann.resolved ? '<span class="ann-orphan-pill" title="Underlying original text was replaced or deleted in Free-Edit draft">Replaced in draft</span>' : ""}</div>
             <div class="ann-card-actions">
               <button type="button" class="ann-btn resolve-card-btn">${ann.resolved ? "Reopen" : "Resolve"}</button>
               ${isAnchored ? '<button type="button" class="ann-btn jump-btn">Jump</button>' : ""}
@@ -4397,7 +4419,7 @@
       menu.querySelector(".act-edit-this").addEventListener("click", () => {
         closeMenus();
         if (!freeEditMode) setFreeEditMode(true);
-        p.contentEditable = "true";
+        if (p.contentEditable !== "true") return showToast(draftConflict || sourceEditHint);
         p.spellcheck = true;
         lastFocusedEditable = p;
         lastFocusedHeading = null;
@@ -4673,6 +4695,17 @@
     updateCounts();
     renderDrawerList();
     const initialSync = initDiskSync();
+    window.galleyFlushReview = async () => {
+      await initialSync;
+      if (draftConflict) throw new Error(draftConflict);
+      if (draftChangedElsewhere) throw new Error("The draft changed elsewhere. Open Notes to review your unsaved edits.");
+      flushPendingDraftNow(false);
+      const notes = annotationWrites, draft = draftWrites;
+      await Promise.all([notes, draft]);
+      if (!draftSynced || !annotationsSynced || draftSaveTimer || notes !== annotationWrites || draft !== draftWrites) {
+        throw new Error("Review changes are not synced. Finish saving or reload before applying.");
+      }
+    };
   }
 
   function initCopyButtons() {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,6 +14,10 @@ import type {
 } from "./types.js";
 
 export interface StatePaths {
+  rootDir: string;
+  baseDir: string;
+  entry?: string;
+  documentId?: string;
   stateDir: string;
   annotationsJson: string;
   annotationsMd: string;
@@ -20,9 +25,65 @@ export interface StatePaths {
   draftMd: string;
 }
 
-export function resolveStatePaths(articleDir: string, stateDirName = ".galley"): StatePaths {
-  const stateDir = stateDirName.startsWith("/") ? stateDirName : join(articleDir, stateDirName);
+export const REVIEW_MARKER = ".galley-document";
+export const PRIVATE_INSTRUCTIONS = ["AGENTS.md", "CLAUDE.md"];
+
+function entryId(root: string, entry: string) {
+  return hashJson([root, entry.replace(/\.pdf$/i, ".tex")]);
+}
+
+export function documentId(root: string, entry: string, paths?: StatePaths) {
+  const live = entryId(realpathSync(root), entry);
+  if (!paths?.entry) return live;
+  if (live !== entryId(realpathSync(paths.rootDir), paths.entry)) throw new Error("Open the matching project and entry.");
+  return paths.documentId ?? live;
+}
+
+export function resolveStatePaths(articleDir: string, stateDirName = ".galley", entry?: string, bind: boolean | "adopt" = false): StatePaths {
+  const rootDir = resolve(articleDir);
+  const baseDir = resolve(rootDir, stateDirName);
+  let stateDir = baseDir;
+  let id: string | undefined;
+  if (entry) {
+    const root = realpathSync(rootDir);
+    id = entryId(root, entry);
+    const owner = join(baseDir, REVIEW_MARKER);
+    if (bind) mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    const base = existsSync(baseDir) ? realpathSync(baseDir) : baseDir;
+    const local = base === root || base.startsWith(root + sep);
+    if (!existsSync(owner)) {
+      const legacy = ["annotations.json", "annotations.md", "draft.json", "draft.md", "proposals", "history", ".documents"];
+      if (bind !== "adopt" && legacy.some(name => existsSync(join(baseDir, name)))) {
+        const ambiguous = !local || readdirSync(root).some(name =>
+          (name === "index.html" || /\.(tex|pdf)$/i.test(name)) && entryId(root, name) !== id);
+        if (ambiguous) throw new Error("Unassigned review. Confirm the original document with galley serve <entry> --state-dir <dir> --adopt-review.");
+      }
+      if (bind) {
+        try {
+          writeFileSync(owner, local ? JSON.stringify({ id, root }) : id, { flag: "wx", mode: 0o600 });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        }
+      }
+    }
+    if (existsSync(owner)) {
+      const raw = readFileSync(owner, "utf8");
+      const marker = raw.startsWith("{") ? JSON.parse(raw) : { id: raw };
+      if (typeof marker.id !== "string" || !/^[a-f0-9]{64}$/.test(marker.id) ||
+          (marker.root !== undefined && typeof marker.root !== "string")) throw new Error(`Invalid review identity in ${owner}`);
+      // A local review moves with its project. Use the original path only as a hash input.
+      if (local && marker.root) id = entryId(marker.root, entry);
+      else if (local) {
+        if (marker.id !== id && !readdirSync(root).some(name => entryId(root, name) === marker.id)) {
+          throw new Error("Unrecognized local review. Start Galley once at its original location before moving this project.");
+        }
+        if (bind) atomicWrite(owner, JSON.stringify({ id: marker.id, root }));
+      }
+      if (marker.id !== id) stateDir = join(baseDir, ".documents", id);
+    }
+  }
   return {
+    rootDir, baseDir, entry, documentId: id,
     stateDir,
     annotationsJson: join(stateDir, "annotations.json"),
     annotationsMd: join(stateDir, "annotations.md"),
@@ -31,28 +92,29 @@ export function resolveStatePaths(articleDir: string, stateDirName = ".galley"):
   };
 }
 
-const PRIVATE_INSTRUCTIONS = ["AGENTS.md", "CLAUDE.md"];
-
-// Feedback files can have arbitrary names outside the state directory.
-function isReviewArtifact(path: string): boolean {
+// Feedback and proposal files can have arbitrary names outside the state directory.
+export function isReviewArtifact(path: string): boolean {
   const fd = openSync(path, "r");
   try {
     const prefix = Buffer.alloc(128);
     const size = readSync(fd, prefix, 0, prefix.length, 0);
     const start = prefix.toString("utf8", 0, size).trimStart();
     if (/^# Galley (?:Feedback Bundle|Review Annotations|Free-Form Draft Edits)(?:\r?\n|$)/.test(start) ||
-        start.startsWith("# Galley Version Diff (")) return true;
+        start.startsWith("# Galley Version Diff (") ||
+        start.startsWith("Revise this proposed passage using the saved comments.")) return true;
     if (start.startsWith("### Annotations on ")) return /^- \*\*(?:¶\d+|Note)\*\* /m.test(readFileSync(fd, "utf8"));
     if (!start.startsWith("{") && !start.startsWith("[")) return false;
     const data: unknown = JSON.parse(readFileSync(fd, "utf8"));
     // Public quote collections can also contain id, quote and note.
-    if (Array.isArray(data) && data.every(item => typeof item?.id === "string")) {
-      return /(?:^|[/\\])(?:galley-)?annotations(?: \(\d+\))?\.json$/i.test(path) ||
-        data.some(a => ("note" in a || "replacement" in a) &&
-          (a.id.startsWith("ann-") || "targetKind" in a || "paraNum" in a || Array.isArray(a.region) || Array.isArray(a.rects)));
-    }
+    if (isAnnotationList(data)) return /(?:^|[/\\])(?:galley-)?annotations(?: \(\d+\))?\.json$/i.test(path) ||
+      data.some(a => ("note" in a || "replacement" in a) &&
+        (a.id.startsWith("ann-") || "targetKind" in a || "paraNum" in a || Array.isArray(a.region) || Array.isArray(a.rects)));
     if (!isRecord(data)) return false;
-    return (typeof data.toId === "string" && /^rev_\d+$/.test(data.toId) && "fromId" in data && Array.isArray(data.files)) ||
+    const edit = (e: unknown) => isRecord(e) && typeof e.original === "string" && typeof e.replacement === "string";
+    return (typeof data.title === "string" && typeof data.file === "string" && /\.(?:html?|tex|pdf)$/i.test(data.file) && edit(data)) ||
+      (typeof data.summary === "string" && Array.isArray(data.edits) && data.edits.some(edit)) ||
+      (typeof data.passage === "string" && Array.isArray(data.comments) && Array.isArray(data.notes)) ||
+      (typeof data.toId === "string" && /^rev_\d+$/.test(data.toId) && "fromId" in data && Array.isArray(data.files)) ||
       (typeof data.headId === "string" && /^rev_\d+$/.test(data.headId) && Array.isArray(data.revisions)) ||
       (("snapshotParagraphs" in data || "texPatches" in data) && isDraftInput(data));
   } catch (error) {
@@ -79,17 +141,22 @@ const SKIP_BUILD_EXTS = new Set([
   ".vrb",
 ]);
 
-export function* projectFiles(dir: string, skip: Set<string>, opts: { latex?: boolean; onExcluded?: (path: string) => void }): Generator<string> {
+// A proposal can introduce new inputs that the last build never recorded.
+export function latexFiles(dir: string, stateDir: string, skipPdf?: string, outDir?: string, onExcluded?: (path: string) => void) {
+  return projectFiles(dir, new Set(["dist", stateDir, skipPdf ?? "", outDir ?? ""]), { latex: true, onExcluded });
+}
+
+export function* projectFiles(dir: string, skip: Set<string>, opts: { latex?: boolean; onExcluded?: (path: string) => void }): Generator<{ path: string; ctimeNs: bigint; size: bigint }> {
   for (const name of readdirSync(dir).sort()) {
     if (name.startsWith(".") || name === "node_modules" || PRIVATE_INSTRUCTIONS.includes(name) || skip.has(name)) continue;
     const path = join(dir, name);
     if (skip.has(path)) continue;
-    const st = lstatSync(path);
+    const st = lstatSync(path, { bigint: true });
     if (st.isDirectory()) {
-      yield* projectFiles(path, skip, opts);
+      if (!existsSync(join(path, REVIEW_MARKER))) yield* projectFiles(path, skip, opts);
     } else if (st.isFile() && !(opts.latex && SKIP_BUILD_EXTS.has(extname(name).toLowerCase()))) {
       if (isReviewArtifact(path)) opts.onExcluded?.(path);
-      else yield path;
+      else yield { path, ctimeNs: st.ctimeNs, size: st.size };
     }
   }
 }
@@ -98,7 +165,7 @@ export function findPrivateReview(dir: string, outputFiles?: Set<string>): strin
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
-    if (entry.name === ".galley" || PRIVATE_INSTRUCTIONS.includes(entry.name)) return path;
+    if (entry.name === ".galley" || entry.name === REVIEW_MARKER || PRIVATE_INSTRUCTIONS.includes(entry.name)) return path;
     if (entry.isDirectory()) {
       const found = findPrivateReview(path, outputFiles);
       if (found) return found;
@@ -116,11 +183,11 @@ function physicalPath(path: string) {
   return join(realpathSync(parent), relative(parent, path));
 }
 
-export function resolveBakeState(sourceDir: string, outDir: string, stateDirName?: string) {
-  const paths = resolveStatePaths(sourceDir, stateDirName);
+export function resolveBakeState(sourceDir: string, outDir: string, stateDirName?: string, entry = "index.html") {
+  const paths = resolveStatePaths(sourceDir, stateDirName, entry);
   const root = realpathSync(sourceDir);
   const output = physicalPath(outDir);
-  const state = physicalPath(paths.stateDir);
+  const state = physicalPath(paths.baseDir);
   const nested = output.startsWith(join(root, sep)) || outDir.startsWith(join(sourceDir, sep));
   if (output === root || root.startsWith(join(output, sep)) || lstatSync(outDir, { throwIfNoEntry: false })?.isSymbolicLink() ||
       (nested && relative(root, output) !== relative(sourceDir, outDir))) {
@@ -133,7 +200,7 @@ export function resolveBakeState(sourceDir: string, outDir: string, stateDirName
       (state.startsWith(join(root, sep)) && existsSync(join(outDir, relative(root, state))))) {
     throw new Error("Output overlaps or contains Galley review data. Use a separate --state-dir and a fresh --out directory.");
   }
-  return { stateDir: resolve(paths.stateDir), draft: loadDraft(paths), outputFiles };
+  return { ...paths, outputFiles };
 }
 
 export function emptyDraft(): DraftState {
@@ -287,7 +354,7 @@ export function atomicWrite(filePath: string, content: string | Buffer): void {
   renameSync(tmp, filePath);
 }
 
-// Restore the previous file contents if any write fails.
+// Keep source files, review data and the final decision together on a failed write.
 export function withRollback<T>(commit: (write: typeof atomicWrite) => T): T {
   const previous = new Map<string, Buffer | null>();
   try {
@@ -405,7 +472,7 @@ export function formatAnnotationsMarkdown(items: Annotation[]): string {
   const ordered = sortAnnotations(items);
   const lines: string[] = ["# Galley Review Annotations", ""];
   if (ordered.length === 0) {
-    lines.push("_No annotations yet._");
+    lines.push("_No open annotations._");
     return `${lines.join("\n")}\n`;
   }
   for (const item of ordered) {
@@ -580,8 +647,13 @@ export function setAnnotationResolved(paths: StatePaths, id: string, resolved: b
   const items = loadAnnotations(paths);
   const item = items.find((a) => a.id === id);
   if (!item) return null;
-  item.resolved = resolved;
-  saveAnnotations(paths, items);
+  if (item.resolved !== resolved) {
+    item.resolved = resolved;
+    saveAnnotations(paths, items);
+  } else {
+    // A previous save may have committed JSON before the Markdown write failed.
+    atomicWrite(paths.annotationsMd, formatAnnotationsMarkdown(items));
+  }
   return items;
 }
 
@@ -590,17 +662,33 @@ export function saveDraft(paths: StatePaths, draft: DraftState, write = atomicWr
   write(paths.draftMd, formatDraftMarkdown(draft));
 }
 
+export function hashJson(value: unknown) {
+  return hashSource(JSON.stringify(value));
+}
+
+export function hashSource(source: string | Buffer) {
+  return createHash("sha256").update(source).digest("hex");
+}
+
 export function formatFeedbackBundle(paths: StatePaths, includeResolved = false): string {
-  const anns = loadAnnotations(paths).filter((a) => includeResolved || !a.resolved);
+  const anns = loadAnnotations(paths);
   const draft = loadDraft(paths);
+  const hasAnnotations = existsSync(paths.annotationsJson);
+  const hasDraft = existsSync(paths.draftJson);
+  if (!hasAnnotations && !hasDraft) {
+    throw new Error(`No annotations.json or draft.json in ${paths.stateDir}. Check --state-dir or save feedback in the studio first.`);
+  }
   return [
     "# Galley Feedback Bundle",
+    ...(paths.stateDir !== paths.baseDir ? [`Review files under --state-dir: \`${relative(paths.baseDir, paths.stateDir)}\``] : []),
     "",
-    anns.length || includeResolved ? formatAnnotationsMarkdown(anns).trim() : "# Galley Review Annotations\n\n_No open annotations._",
+    hasAnnotations
+      ? formatAnnotationsMarkdown(includeResolved ? anns : anns.filter((a) => !a.resolved)).trim()
+      : "_No annotations.json file._",
     "",
     "---",
     "",
-    formatDraftMarkdown(draft).trim(),
+    hasDraft ? formatDraftMarkdown(draft).trim() : "_No draft.json file._",
     "",
   ].join("\n");
 }

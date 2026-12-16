@@ -1,12 +1,13 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseHTML } from "linkedom";
-import { inlineHtmlToMd, projectFiles, resolveBakeState } from "./state.js";
+import { inlineHtmlToMd, loadDraft, projectFiles, resolveBakeState } from "./state.js";
 import type { BakeResult, DraftState } from "./types.js";
 
 export interface BakeOptions {
   articleDir: string;
   outDir: string;
+  sourceHtml?: string;
   stateDir?: string;
   writeMarkdown?: boolean;
   onExcluded?: (path: string) => void;
@@ -60,16 +61,17 @@ function slugify(text: string): string {
     .replace(/^-+|-+$/g, "") || "section";
 }
 
-export function copyProjectFiles(srcDir: string, dstDir: string, files: ReturnType<typeof projectFiles>, outputFiles: Set<string>) {
+export function copyProjectFiles(srcDir: string, dstDir: string, files: ReturnType<typeof projectFiles>, outputFiles: Set<string>, copied?: Map<string, bigint>) {
   // A leftover asset may still be published or silently satisfy a missing TeX input.
-  const plan = Array.from(files, path => ({ path, dest: join(dstDir, relative(srcDir, path)) }));
+  const plan = Array.from(files, file => ({ ...file, dest: join(dstDir, relative(srcDir, file.path)) }));
   for (const file of plan) outputFiles.delete(file.dest);
   if (outputFiles.size) {
     throw new Error(`Unexpected file in output: ${outputFiles.values().next().value}. Use a fresh --out directory.`);
   }
   mkdirSync(dstDir, { recursive: true });
-  for (const { path, dest } of plan) {
+  for (const { path, dest, ctimeNs } of plan) {
     mkdirSync(dirname(dest), { recursive: true });
+    copied?.set(dest, ctimeNs);
     cpSync(path, dest);
   }
 }
@@ -364,13 +366,14 @@ export function bakeArticle(opts: BakeOptions): BakeResult {
   }
 
   const statePaths = resolveBakeState(sourceDir, outDir, opts.stateDir);
-  const rawHtml = readFileSync(indexHtmlPath, "utf8");
-  const { html, markdown, applied } = bakeHtmlWithDraft(rawHtml, statePaths.draft);
+  const draft = loadDraft(statePaths);
+  const rawHtml = opts.sourceHtml ?? readFileSync(indexHtmlPath, "utf8");
+  const { html, markdown, applied } = bakeHtmlWithDraft(rawHtml, draft);
 
   if (opts.writeMarkdown === false && existsSync(join(outDir, "index.md"))) {
     throw new Error("Output already contains index.md. Use a fresh --out directory with --no-md.");
   }
-  const skip = new Set([outDir, statePaths.stateDir, indexHtmlPath, join(sourceDir, "index.md")]);
+  const skip = new Set([outDir, statePaths.baseDir, indexHtmlPath, join(sourceDir, "index.md")]);
   // A root dist/ can be a site's asset bundle as well as Galley's default output.
   if (existsSync(join(sourceDir, "dist", "index.html")) && !/["'](?:\.?\/)?dist\//.test(html)) {
     skip.add(join(sourceDir, "dist"));
