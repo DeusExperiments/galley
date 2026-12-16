@@ -41,30 +41,58 @@ identify each project by its absolute location.
 2. Save notes in the browser. Ask your agent to **“Propose revisions in Galley
    without modifying the manuscript.”** To request direct edits instead,
    ask it to **“Address Galley feedback.”**
-3. Read the proposed revisions with
-   `galley feedback ./paper/main.tex --state-dir "$HOME/reviews/paper"`.
+3. Open **Proposals** and switch between **Original**, **Proposed** and the
+   highlighted source **Diff**. **Comment** saves feedback for an agent to
+   read with `galley feedback`. **Reject** leaves the source and notes unchanged.
 
 ## Iterate and approve
 
-1. On the running studio, `GET /api/proposals` lists the current document's
-   proposals. Keep the `id` and `reviewHash` of the version you inspect.
-2. Request `GET /api/proposals/<id>/diff` or `GET /api/proposals/<id>/preview`
-   with the hash in the `X-Galley-Review` header. Use `?previous=1` on the diff
-   to compare successive revisions or `?original=1` on the preview for the original.
-3. Send JSON to `POST /api/proposals` with `Content-Type: application/json`.
-   Include `id`, `reviewHash` and an `action` such as `comment`, `reject`,
-   `approve` or `unapprove`. For a comment, include the text in `comment`.
-   If the review has changed, read it again before deciding.
-4. To revise a pending proposal, submit JSON through `galley propose` with
-   `previousId`, the latest `reviewHash`, a `summary` and an array of `edits`.
-   Each edit replaces an exact `original` passage in the proposed text with
-   its `replacement`. The edits must be unique and cannot overlap.
-5. After approval, run
-   `galley apply ./paper/main.tex <id> --state-dir "$HOME/reviews/paper"`.
+1. Add a comment to the pending version. Choose **Copy revision request**
+   and paste it into a trusted agent. This copies the proposed passage,
+   linked notes, comments and the expected response format. You control
+   where the text goes. If the agent has no project access, save its JSON
+   reply privately and submit it with `galley propose ./paper reply.json
+   --state-dir "$HOME/reviews/paper"`. Keep the copied `reviewHash` in the
+   reply. If the review changed, copy a fresh request and revise it again.
+2. Read the summary and select **Since v1** to compare successive versions.
+   Earlier versions retain their comments. Repeat on the latest draft as needed.
+3. **Approve** records your choice. **Undo approval** returns it to review.
+   Both pending and approved versions count toward the Proposals button.
+   If Galley shows **Renew approval**, the older record lacks a fingerprint.
+   Recheck the passage and linked notes, then renew approval before applying.
+   This preserves the notes and their resolution status. Approval covers the
+   entire target file and any saved direct edits used in the HTML preview.
+   For LaTeX it covers the compiler, queued edits and project files available
+   to the preview build. Keep manuscript inputs inside the project. Galley
+   rejects external manuscript files that it cannot verify. Changes to another
+   project file or a switch of compiler can require fresh approval.
+   If an approval becomes stale, choose **Undo approval**,
+   check the updated preview and approve again. If linked notes changed or
+   the passage no longer matches, reject the old version and submit a fresh proposal.
+4. Open the HTML directory or LaTeX entry file and click **Apply** to write
+   an approved version. **Approve & Apply** does both in one confirmation.
+   Alternatively run `galley apply ./paper/main.tex <id> --state-dir "$HOME/reviews/paper"`.
    Use the same TeX compiler as the studio, for example `--engine pdflatex`.
-   Reconcile queued edits in the target file first. Galley verifies the
-   approved source and linked feedback and resolves linked notes on success.
-   Existing PDFs are read-only. Open the matching LaTeX entry to apply changes.
+   Reconcile queued edits in the proposal's target file first. The studio
+   lists queued edits in other files separately. Only `galley bake` includes
+   those edits in the output.
+   Galley checks the saved passage and linked feedback, verifies the LaTeX
+   build or baked `index.html` in a temporary directory, and resolves any
+   remaining open linked notes on success. Resolving or reopening a note
+   after approval preserves the approval. Changes to its text still block application.
+   Apply waits for local edits to sync. If a save fails, keep that tab open
+   and check your edits before reloading.
+5. An existing PDF opens for review only. Use the same state directory
+   when opening its LaTeX source. A PDF-only text suggestion needs manual
+   editing in the original authoring tool. PDF history allows comparison only.
+   Restore from the LaTeX entry or HTML studio to limit changes to that
+   document and its draft. Galley saves the current version first and checks
+   the selected files before replacing them. Include annotations only if
+   you want them restored. Compile multi-file papers before saving a version
+   so that history can record which chapters belong to it. Opening a LaTeX
+   entry without a build record triggers a rebuild. If a restored version
+   fails to build, the source stays restored. Fix the error shown in the
+   viewer, then choose **Rebuild**.
 
 ## Submit a proposal
 
@@ -83,7 +111,7 @@ content changes or the passage stops matching, submit a fresh proposal.
 
 | Open in Galley | Preview | Apply |
 | --- | --- | --- |
-| HTML article directory | HTML source returned as text | Checks the edited page and its assets. Changes to `index.html` also update matching text in `index.md`. |
+| HTML article directory | Local HTML and CSS with scripts disabled | Checks the edited page and its assets. Changes to `index.html` also update matching text in `index.md`. |
 | LaTeX entry file | PDF built in a temporary copy | Updates the source, PDF, log and SyncTeX after a successful build |
 | Existing PDF | Typeset preview for proposals targeting an adjacent matching LaTeX project, or text comparison for PDF-only proposals | Review only |
 

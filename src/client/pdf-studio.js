@@ -1258,8 +1258,23 @@ document.addEventListener("keydown", (ev) => {
 
 (async () => {
   if (preview) {
+    const id = params.get("proposal");
     document.body.classList.add("pdf-preview");
-    return renderPdf();
+    docTitleEl.textContent = id ? "Proposed" : "Original";
+    if (!id) return renderPdf();
+    pagesHost.querySelector(".pdf-loading").textContent = "Typesetting proposal…";
+    try {
+      const response = await fetch(`/api/proposals/${encodeURIComponent(id)}/preview`, {
+        headers: { ...headers, "X-Galley-Review": params.get("review") },
+      });
+      if (!response.ok) throw new Error(await response.text());
+      await renderPdf({ data: await response.arrayBuffer() });
+    } catch (error) {
+      buildBanner.hidden = false;
+      buildBanner.textContent = `Preview unavailable: ${error.message}`;
+      pagesHost.replaceChildren();
+    }
+    return;
   }
   if (await loadState() === false) return;
   if (docInfo.buildError) {

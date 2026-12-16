@@ -44,7 +44,9 @@ node dist/cli.js verify ./my-article/dist
 
 ## Review proposals
 
-Submit a revision with `galley propose` and inspect it with `galley feedback`. The [local review API](docs/agent-workflow.md#iterate-and-approve) lets clients preview, comment on and approve a version. Approval leaves the source intact. Use `galley apply` to write the approved version.
+To review first, ask **“Propose revisions in Galley.”** Open **Proposals** to compare versions and leave comments. **Copy revision request** works with any agent that can return JSON.
+
+**Approve** saves your choice. **Apply** writes the approved version. **Approve & Apply** combines both steps in an editable project. Galley handles these actions locally without a model. [See the approval workflow](docs/agent-workflow.md#iterate-and-approve).
 
 ---
 
@@ -57,7 +59,7 @@ Submit a revision with `galley propose` and inspect it with `galley feedback`. T
 | `galley bake [dir or file.tex]` | Exports HTML with synced Markdown or a LaTeX project with queued edits | `--out dist`, `--state-dir .galley`, `--no-md`, `--compile`, `--engine <cmd>` |
 | `galley verify [dir]` | Runs privacy, asset, SVG geometry, duplicate-sentence, MD↔HTML parity, and claim-ledger checks | `--strict`, `--json`, `--forbid <marker>` |
 | `galley feedback [dir or file]` | Prints open annotations, draft edits and proposal feedback. Add `--all` for closed notes and proposals. | `--all`, `--state-dir .galley`, `--out <file.md>` |
-| `galley propose <dir or file> <file.json or ->` | Submits a revision from a local JSON file or stdin for review | `--state-dir .galley` |
+| `galley propose <dir or file> <file.json or ->` | Submits a revision from a local JSON file or stdin for review in the studio | `--state-dir .galley` |
 | `galley apply <dir or file.tex> <id>` | Applies one approved version and resolves its linked notes | `--state-dir .galley`, `--engine <cmd>` |
 | `galley resolve <dir or file> <id>` | Marks one annotation resolved and keeps its text and location | `--state-dir .galley` |
 | `galley reopen <dir or file> <id>` | Returns a resolved annotation to open feedback | `--state-dir .galley` |
@@ -70,11 +72,11 @@ Galley checks the PDF contents so that changing a file timestamp leaves figure b
 
 If the text disappeared, a match is ambiguous, or a figure box needs repositioning, open **Notes** and choose **Reattach** on the note marked **Needs review**. Select the new text and right-click, or hold **Shift** and drag a new box. Check the note and choose **Save** to update its location. Press **Esc** to cancel.
 
-If two tabs edit the same draft, Galley keeps the conflicting edits in the browser. Open **Notes**, copy your edits, then choose **Discard local edits** to reload the saved draft and reconcile your changes.
+If two tabs edit the same draft, Galley keeps the conflicting edits in the browser and blocks Apply. Open **Notes**, copy your edits, then choose **Discard local edits** to reload the saved draft and reconcile your changes.
 
 For API clients, `GET /api/draft` returns `{ draft, draftHash }`. Include that `draftHash` alongside the edited `draft` in a `PUT` (replace) or `POST` (merge) and keep the new hash from each successful response. On HTTP 409, fetch the latest draft and reconcile edits before retrying. A `POST` that only appends new TeX patches can omit the hash.
 
-For a blog, serve the directory containing the article’s `index.html`. Direct edits and annotations belong to this page. Other pages open without studio controls. To change another HTML file, submit a proposal with its relative path.
+For a blog, serve the directory containing the article’s `index.html`. Direct edits and annotations belong to this page. Other pages open without studio controls. To change another HTML file, submit a proposal with its relative path and review it from the main article.
 
 For multiple documents in one directory, pass the same entry file to the studio and CLI, for example `galley feedback ./paper/supplement.tex`. A PDF and its adjacent same-name LaTeX source share a review. [See how Galley separates review files and checks approvals](docs/agent-workflow.md#choose-the-review-entry).
 

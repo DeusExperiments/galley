@@ -10,6 +10,7 @@ import {
   bakeArticle, captureRevision, detectTexEngine, emptyDraft, loadAnnotations, loadDraft, resolveStatePaths,
   restoreRevision, saveAnnotations, saveDraft, startServer, verifyArticle,
 } from "../dist/index.js";
+import { submitProposal } from "../dist/proposals.js";
 
 const executablePath = process.env.CHROME_BIN ||
   ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/brave"].find(existsSync);
@@ -49,6 +50,106 @@ describe("Galley browser review", { skip: !executablePath && "Set CHROME_BIN to 
     }
     return { dir, source, paths: resolveStatePaths(dir), start, context };
   }
+
+  it("rejects stale Apply and shows the actual source after approval, application and reload", async t => {
+    const { dir, source, paths, start } = await review(t);
+    saveAnnotations(paths, [{ id: "edit", kind: "edit", quote: "Alpha", replacement: "Beta", paraNum: 1 }]);
+    submitProposal(dir, paths, { title: "Change", file: "index.html", original: "Alpha",
+      replacement: "Alpha revised", annotationIds: ["edit"] });
+    const page = await start();
+    await page.locator(".user-inline-edit").waitFor();
+    await page.locator("#galley-proposals-btn").click();
+    await page.locator(".gp-approve").click();
+    await page.locator(".gp-unapprove").waitFor();
+    const other = await page.context().newPage();
+    await other.goto(page.url());
+    await other.locator("#galley-proposals-btn").click();
+    await other.locator(".gp-unapprove").click();
+    await other.locator(".gp-approve").waitFor();
+    await page.locator(".gp-accept").click();
+    await page.locator(".gp-error").filter({ hasText: "Review changed" }).waitFor();
+    assert.match(readFileSync(source, "utf8"), /<p>Alpha<\/p>/);
+    assert.ok(!loadAnnotations(paths)[0].resolved);
+    await other.locator(".gp-approve").click();
+    await other.locator(".gp-unapprove").waitFor();
+    await Promise.all([other.waitForEvent("load"), other.locator(".gp-accept").click()]);
+    await other.locator(".notes-trigger-btn").filter({ hasText: "Synced" }).waitFor();
+    assert.ok(loadAnnotations(paths)[0].resolved);
+    assert.match(readFileSync(source, "utf8"), /Alpha revised/);
+    assert.match(await other.locator("main p").first().innerText(), /Alpha revised/);
+    await other.locator(".notes-trigger-btn").click();
+    await other.locator(".resolve-card-btn").click();
+    await other.locator(".user-inline-edit").waitFor();
+    await other.locator(".resolve-card-btn").click();
+    await other.locator(".user-inline-edit").waitFor({ state: "detached" });
+  });
+
+  it("refreshes a moved passage and requires the author to reconsider an old approval", async t => {
+    const { dir, source, paths, start } = await review(t);
+    submitProposal(dir, paths, { title: "Edit", file: "index.html", original: "Alpha", replacement: "Beta" });
+    const page = await start();
+    await page.locator("#galley-proposals-btn").click();
+    const first = page.frameLocator(".gp-preview iframe").locator("main p").first();
+    await first.filter({ hasText: "Beta" }).waitFor();
+    await page.locator(".gp-approve").click();
+    await page.locator(".gp-unapprove").waitFor();
+    writeFileSync(source, "<main><p>New lead</p><p>Alpha</p></main>");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await first.filter({ hasText: "New lead" }).waitFor();
+    assert.ok(await page.locator(".gp-accept").isHidden());
+    assert.match(await page.locator(".gp-readonly").textContent(), /Undo approval/);
+  });
+
+  it("refuses to approve a different passage from the displayed diff", async t => {
+    const { dir, source, paths, start } = await review(t);
+    const p = submitProposal(dir, paths, { title: "Edit", file: "index.html", original: "Alpha", replacement: "Seen" });
+    const page = await start();
+    await page.locator("#galley-proposals-btn").click();
+    await page.locator(".gp-modes [data-view=diff]").click();
+    assert.equal(await page.locator(".gp-diff ins").textContent(), "Seen");
+    writeFileSync(join(paths.stateDir, "proposals", p.id + ".json"), JSON.stringify({ ...p, replacement: "Unseen" }));
+    await page.locator(".gp-accept").click();
+    await page.locator(".gp-error").filter({ hasText: "Review changed" }).waitFor();
+    assert.match(readFileSync(source, "utf8"), /<p>Alpha<\/p>/);
+  });
+
+  it("follows a copied revision on focus and warns before discarding another draft", async t => {
+    const { dir, paths, start, context } = await review(t);
+    const propose = data => submitProposal(dir, paths, { file: "index.html", ...data });
+    const a = propose({ title: "First", original: "Alpha", replacement: "Beta" });
+    const b = propose({ title: "Other", original: "Second", replacement: "Last" });
+    const page = await start();
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async text => window.copied = text,
+    } }));
+    await page.locator("#galley-proposals-btn").click();
+    const card = id => page.locator(`.galley-hist-item[data-id="${id}"]`);
+    const input = page.locator(".gp-review textarea");
+    await card(b.id).click();
+    await input.fill("Still thinking");
+    await card(a.id).click();
+    await input.fill("Use Gamma");
+    await page.locator(".gp-handoff").click();
+    await page.waitForFunction(() => window.copied);
+    const reply = await page.evaluate(() => JSON.parse(window.copied.split("\n").find(line => line.startsWith('{"previousId"'))));
+    assert.equal(reply.previousId, a.id);
+    await input.fill("One more thought");
+    const next = propose({ ...reply, summary: "Revised", edits: [{ original: "Beta", replacement: "Gamma" }] });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await card(next.id).waitFor();
+    assert.equal(await card(next.id).getAttribute("aria-pressed"), "true");
+    context.removeAllListeners("dialog");
+    const warning = page.waitForEvent("dialog");
+    const click = page.locator(".gp-accept").click();
+    const dialog = await warning;
+    assert.match(dialog.message(), /unsent comments/);
+    await dialog.dismiss();
+    await click;
+    await card(a.id).click();
+    assert.match(await page.locator(".gp-comments").textContent(), /Unsent comment\nOne more thought/);
+    await card(b.id).click();
+    assert.equal(await input.inputValue(), "Still thinking");
+  });
 
   it("hides a resolved HTML highlight until the note reopens, including after reload", async t => {
     const { paths, start } = await review(t);
@@ -226,6 +327,120 @@ describe("Galley browser review", { skip: !executablePath && "Set CHROME_BIN to 
     await page.getByRole("button", { name: "Edit Page", exact: true }).first().click();
     assert.equal(await page.locator("main p[contenteditable=true]").count(), 0);
     assert.deepEqual(loadDraft(paths).inserts, inserts);
+  });
+
+  it("keeps stale edits local across reload until the author discards them", async t => {
+    const { dir, paths, source, start, context } = await review(t);
+    submitProposal(dir, paths, { title: "Edit", file: "index.html", original: "Alpha", replacement: "Beta" });
+    const first = await start();
+    const second = await context.newPage();
+    await second.goto(first.url());
+    for (const tab of [first, second]) {
+      await tab.locator(".notes-trigger-btn").filter({ hasText: "Synced" }).waitFor();
+      await tab.getByRole("button", { name: "Edit Page", exact: true }).first().click();
+    }
+    await first.locator("main p").first().press("End");
+    await first.keyboard.type(" saved");
+    await first.evaluate(() => window.galleyFlushReview());
+    const conflict = second.locator(".notes-trigger-btn").filter({ hasText: "Draft conflict" });
+    await second.locator("main p").last().press("End");
+    await second.keyboard.type(" local");
+    await assert.rejects(second.evaluate(() => window.galleyFlushReview()), /not synced|changed elsewhere/);
+    await conflict.waitFor();
+    await first.reload();
+    await first.locator(".notes-trigger-btn").filter({ hasText: "Synced" }).waitFor();
+    assert.match(await first.locator("main p").first().textContent(), /Alpha saved/);
+    await second.reload();
+    await conflict.waitFor();
+    assert.match(await second.locator("main p").last().textContent(), /Second local/);
+    await second.locator("#galley-proposals-btn").click();
+    await second.locator(".gp-accept").click();
+    await second.locator(".gp-error").filter({ hasText: "changed elsewhere" }).waitFor();
+    assert.match(readFileSync(source, "utf8"), /<p>Alpha<\/p>/);
+    await second.reload();
+    await conflict.click();
+    await second.getByRole("button", { name: "Discard local edits" }).click();
+    await Promise.all([second.waitForEvent("load"), second.locator(".revert-draft-btn").click()]);
+    await second.locator(".notes-trigger-btn").filter({ hasText: "Synced" }).waitFor();
+    assert.match(await second.locator("main p").first().textContent(), /Alpha saved/);
+    assert.doesNotMatch(await second.locator("main p").last().textContent(), /local/);
+    assert.deepEqual(Object.keys(loadDraft(paths).blocks), ["orig-1"]);
+  });
+
+  it("retries a failed save on its own version and never resurrects a reverted title", async t => {
+    const { source, start, paths, dir } = await review(t);
+    writeFileSync(source, '<div class="header-meta"></div><main><h1>Draft title</h1><p>Alpha</p></main>');
+    submitProposal(dir, paths, { title: "Rename", file: "index.html", original: "Draft title", replacement: "Final title" });
+    const page = await start();
+    const synced = page.locator(".notes-trigger-btn").filter({ hasText: "Synced" });
+    await synced.waitFor();
+    await page.route("**/api/draft", route => route.abort());
+    await page.getByRole("button", { name: "Edit Page", exact: true }).first().click();
+    await page.locator("main h1").fill("Abandoned");
+    await assert.rejects(page.evaluate(() => window.galleyFlushReview()), /not synced/);
+    await page.unroute("**/api/draft");
+    await page.reload();
+    await synced.waitFor();
+    assert.equal(loadDraft(paths).meta.title, "Abandoned");
+
+    const other = await browser.newPage();
+    t.after(() => other.close());
+    await other.goto(page.url());
+    const otherSynced = other.locator(".notes-trigger-btn").filter({ hasText: "Synced" });
+    await otherSynced.waitFor();
+    assert.equal(await other.locator("main h1").textContent(), "Abandoned");
+    await synced.click();
+    await page.locator(".revert-draft-btn").click();
+    await page.locator(".revert-draft-btn").click();
+    await page.evaluate(() => window.galleyFlushReview());
+    assert.deepEqual(loadDraft(paths).meta, {});
+    await page.locator(".close-drawer-btn").click();
+    await page.locator("#galley-proposals-btn").click();
+    await Promise.all([page.waitForEvent("load"), page.locator(".gp-accept").click()]);
+    await other.reload();
+    await otherSynced.waitFor();
+    assert.equal(await other.locator("main h1").textContent(), "Final title");
+    assert.deepEqual(loadDraft(paths).meta, {});
+
+    writeFileSync(paths.draftJson, JSON.stringify({ meta: { originalTitle: "Draft title", title: "Obsolete" } }));
+    await page.reload();
+    await page.locator(".notes-trigger-btn").filter({ hasText: "Draft conflict" }).waitFor();
+    assert.equal(await page.locator("main h1").textContent(), "Final title");
+    await assert.rejects(page.evaluate(() => window.galleyFlushReview()), /title or subtitle changed/);
+  });
+
+  it("keeps an unread draft intact when editing after an interrupted load", async t => {
+    const { paths, start, context, dir, source } = await review(t);
+    saveAnnotations(paths, []);
+    submitProposal(dir, paths, { title: "Edit", file: "index.html", original: "Alpha", replacement: "Beta" });
+    const saved = { "orig-2": { paragraphs: ["Unpublished edit"] } };
+    writeFileSync(paths.draftJson, JSON.stringify({ blocks: saved }));
+    const writes = [];
+    await context.route("**/api/draft", route => {
+      if (route.request().method() === "GET") return route.abort();
+      writes.push(route.request().method());
+      return route.continue();
+    });
+    const page = await start();
+    await page.locator(".ann-toast").filter({ hasText: "Could not load the draft" }).waitFor();
+    assert.doesNotMatch(await page.locator(".notes-trigger-btn").textContent(), /Synced/);
+    await page.getByRole("button", { name: "Edit Page", exact: true }).first().click();
+    await page.locator("main p").first().press("End");
+    await page.keyboard.type(" changed");
+    await page.waitForFunction(() => Object.keys(localStorage).some(key =>
+      key.startsWith("galley_draft_v1:") && localStorage[key].includes("changed")));
+    assert.deepEqual(writes, []);
+    assert.deepEqual(loadDraft(paths).blocks, saved);
+    await page.locator("#galley-proposals-btn").click();
+    await page.locator(".gp-accept").click();
+    await page.locator(".gp-error").filter({ hasText: "not synced" }).waitFor();
+    assert.match(readFileSync(source, "utf8"), /<p>Alpha<\/p>/);
+    assert.deepEqual(writes, []);
+    await context.unroute("**/api/draft");
+    await page.reload();
+    await page.locator(".notes-trigger-btn").filter({ hasText: "Draft conflict" }).waitFor();
+    assert.match(await page.locator("main p").first().textContent(), /Alpha changed/);
+    assert.deepEqual(loadDraft(paths).blocks, saved);
   });
 
   for (const file of ["index.html", "main.tex"]) {

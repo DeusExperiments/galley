@@ -241,7 +241,7 @@ async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; data: unk
 
 export function injectStudioAssets(html: string, projectId = "", stateDir?: string): string {
   let out = html;
-  const assets = ["studio", "history"];
+  const assets = ["studio", "history", "proposals"];
   if (!out.includes("/__galley/studio.css")) {
     const styles = assets.map(name => `<link rel="stylesheet" href="/__galley/${name}.css" data-galley-injected="1">`).join("\n  ");
     out = /<\/head>/i.test(out)
@@ -1004,6 +1004,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
           "reader.js",
           "history.js",
           "history.css",
+          "proposals.js",
+          "proposals.css",
           "pdf-studio.js",
           "pdf-studio.css",
         ].includes(name)
