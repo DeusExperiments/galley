@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { writeFileSync } from "node:fs";
-import { basename, relative, resolve } from "node:path";
+import { statSync, writeFileSync } from "node:fs";
+import { basename, dirname, relative, resolve } from "node:path";
 import { bakeArticle } from "./bake.js";
 import {
   captureRevision,
@@ -14,7 +14,7 @@ import { bakeLatex } from "./latex/bake.js";
 import { detectLatexEntry } from "./latex/compiler.js";
 import { verifyLatex } from "./latex/verify.js";
 import { resolveServeTarget, startServer } from "./server.js";
-import { formatFeedbackBundle, resolveStatePaths } from "./state.js";
+import { formatFeedbackBundle, resolveStatePaths, setAnnotationResolved, withReviewWrite } from "./state.js";
 import { verifyArticle } from "./verify.js";
 
 const HELP = `galley — Local-first editorial proof studio for writing technical articles with coding agents
@@ -32,8 +32,12 @@ Usage:
   galley verify [dir|file.tex] [--strict] [--json] [--forbid <marker>]
       Run pre-publish checks for HTML/MD articles or LaTeX projects (privacy leaks, assets, SVG/TeX diagnostics, claim ledger).
 
-  galley feedback [dir] [--state-dir .galley] [--out <file.md>]
-      Print or export an agent-ready Markdown bundle of annotations and draft edits.
+  galley feedback [dir|file.pdf|file.tex] [--all] [--state-dir .galley] [--out <file.md>]
+      Print open annotations and draft edits. Include resolved annotations with --all.
+
+  galley resolve <dir|file.pdf|file.tex> <id> [--state-dir .galley]
+  galley reopen <dir|file.pdf|file.tex> <id> [--state-dir .galley]
+      Update one annotation by the ID shown in feedback.
 
   galley history <list|save|diff|restore> [dir|file.tex|file.pdf] [args...]
       Inspect, save named milestones, diff, or non-destructively restore document versions.
@@ -225,10 +229,21 @@ export async function runCli(argv: string[]): Promise<number> {
     return report.ok ? 0 : 1;
   }
 
-  if (parsed.cmd === "feedback") {
-    const dir = resolve(parsed.positionals[0] ?? ".");
-    const paths = resolveStatePaths(dir, getFlag(parsed, "--state-dir") ?? ".galley");
-    const bundle = formatFeedbackBundle(paths);
+  if (["feedback", "resolve", "reopen"].includes(parsed.cmd)) {
+    const target = resolve(parsed.positionals[0] ?? ".");
+    const dir = statSync(target).isFile() ? dirname(target) : target;
+    const paths = resolveStatePaths(dir, getFlag(parsed, "--state-dir"));
+    if (parsed.cmd !== "feedback") {
+      const id = parsed.positionals[1];
+      if (!id || parsed.positionals.length !== 2) throw new Error(`Usage: galley ${parsed.cmd} <dir|file> <id>`);
+      const resolved = parsed.cmd === "resolve";
+      if (!await withReviewWrite(paths, () => setAnnotationResolved(paths, id, resolved))) {
+        throw new Error(`Unknown annotation ID: ${id}`);
+      }
+      console.log(`${resolved ? "Resolved" : "Reopened"} annotation ${id}`);
+      return 0;
+    }
+    const bundle = formatFeedbackBundle(paths, parsed.booleans.has("--all"));
     const outPath = getFlag(parsed, "--out");
     if (outPath) {
       writeFileSync(resolve(outPath), bundle, "utf8");

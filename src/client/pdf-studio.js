@@ -96,8 +96,8 @@ async function saveReview(url, body, method = "POST") {
   }
 }
 
-async function syncAnnotations(next) {
-  const data = await saveReview("/api/annotations", { annotations: next }, "PUT");
+async function syncAnnotations(next, method = "PUT") {
+  const data = await saveReview("/api/annotations", method === "PUT" ? { annotations: next } : next, method);
   if (!data) return false;
   annotations = data.annotations;
   updateNotesUi();
@@ -135,8 +135,9 @@ async function loadState() {
 }
 
 function updateNotesUi() {
-  notesBtn.textContent = `Notes (${annotations.length}) · Synced`;
-  drawerTitle.textContent = `Annotations (${annotations.length}) · Live Disk Sync`;
+  const openCount = annotations.filter(a => !a.resolved).length;
+  notesBtn.textContent = `Notes (${openCount}) · Synced`;
+  drawerTitle.textContent = `Annotations (${openCount} open) · Live Disk Sync`;
   renderDrawer();
 }
 
@@ -158,6 +159,7 @@ function formatAllMarkdown() {
       lines.push(`- ${tag} (${ann.color || "yellow"}) > "${q}"`);
       if (ann.note) lines.push(`  - Comment: ${ann.note}`);
     }
+    lines.push("  - ID: `" + ann.id + "` · " + (ann.resolved ? "Resolved" : "Open"));
   }
   return `${lines.join("\n")}\n`;
 }
@@ -192,6 +194,7 @@ function renderDrawer() {
       <div class="pdf-card-head">
         <span class="pdf-tag-pill"></span>
         <div class="pdf-card-actions">
+          <button type="button" class="pdf-mini-btn resolve-btn">${ann.resolved ? "Reopen" : "Resolve"}</button>
           <button type="button" class="pdf-mini-btn jump-btn">Jump</button>
           <button type="button" class="pdf-mini-btn del-btn danger">Delete</button>
         </div>
@@ -205,7 +208,7 @@ function renderDrawer() {
       }
       ${ann.note ? `<div class="pdf-card-note"></div>` : ""}
     `;
-    card.querySelector(".pdf-tag-pill").textContent = formatTag(ann);
+    card.querySelector(".pdf-tag-pill").textContent = formatTag(ann) + (ann.resolved ? " · Resolved" : "");
     if (ann.kind === "edit") {
       card.querySelector(".pdf-diff-orig").textContent = ann.quote || "";
       card.querySelector(".pdf-diff-new").textContent = ann.replacement || "";
@@ -215,6 +218,9 @@ function renderDrawer() {
     if (ann.note) {
       card.querySelector(".pdf-card-note").textContent = ann.note;
     }
+    card.querySelector(".resolve-btn").addEventListener("click", () =>
+      syncAnnotations({ id: ann.id, resolved: !ann.resolved }, "PATCH")
+    );
     card.querySelector(".jump-btn").addEventListener("click", () => jumpToAnnotation(ann));
     card.querySelector(".del-btn").addEventListener("click", async () => {
       if (!await syncAnnotations(annotations.filter((a) => a.id !== ann.id))) return;
@@ -341,12 +347,16 @@ async function resolveAnnotationGeometry(ann) {
   return { page: targetPage, rects: [] };
 }
 
+let overlayId = 0;
 async function renderAllAnnotationOverlays() {
+  const id = ++overlayId;
   for (const pv of pageViews.values()) {
     pv.annLayer.innerHTML = "";
   }
   for (const ann of annotations) {
+    if (ann.resolved) continue;
     const geom = await resolveAnnotationGeometry(ann);
+    if (id !== overlayId) return;
     const pv = pageViews.get(geom.page);
     if (!pv || !geom.rects.length) continue;
 

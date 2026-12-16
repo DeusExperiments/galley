@@ -52,7 +52,8 @@ node dist/cli.js verify ./my-article/dist
 | `galley serve [dir]` | Starts the loopback-only (`127.0.0.1`) review server with live auto-injection and `/api/annotations` + `/api/draft` sync | `--port 8766`, `--host 127.0.0.1`, `--state-dir .galley`, `--no-inject` |
 | `galley bake [dir or file.tex]` | Exports HTML with synced Markdown or a LaTeX project with queued edits | `--out dist`, `--state-dir .galley`, `--no-md`, `--compile`, `--engine <cmd>` |
 | `galley verify [dir]` | Runs privacy, asset, SVG geometry, duplicate-sentence, MD↔HTML parity, and claim-ledger checks | `--strict`, `--json`, `--forbid <marker>` |
-| `galley feedback [dir]` | Prints or exports a combined agent-ready Markdown feedback bundle | `--state-dir .galley`, `--out <file.md>` |
+| `galley feedback [dir]` | Prints open notes with IDs and direct draft edits. Add `--all` for resolved notes. | `--state-dir .galley`, `--out <file.md>`, `--all` |
+| `galley resolve <dir> <id>` / `galley reopen <dir> <id>` | Mark a note resolved or reopen it. In either viewer, use the corresponding button in Notes. | `--state-dir .galley` |
 
 ---
 

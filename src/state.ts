@@ -1,5 +1,6 @@
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   AddedSection,
   Annotation,
@@ -163,6 +164,7 @@ export function isAnnotationList(data: unknown): data is Annotation[] {
   const ids = new Set<string>();
   for (const item of data) {
     if (typeof item?.id !== "string" || !item.id.trim() || ids.has(item.id)) return false;
+    if (item.resolved !== undefined && typeof item.resolved !== "boolean") return false;
     ids.add(item.id);
   }
   return true;
@@ -200,7 +202,7 @@ export function isDraftInput(data: unknown): data is Partial<DraftState> {
 export function loadAnnotations(paths: StatePaths): Annotation[] {
   const data = readStateJson(paths.annotationsJson, paths.annotationsMd, []);
   if (!isAnnotationList(data)) {
-    throw new Error(`Invalid annotations in ${paths.annotationsJson}. Expected unique IDs.`);
+    throw new Error(`Invalid annotations in ${paths.annotationsJson}. Expected unique IDs and optional boolean resolved flags.`);
   }
   return data;
 }
@@ -232,6 +234,48 @@ export function normalizeDraft(raw: Partial<DraftState> | null | undefined): Dra
       : [],
     ...(Array.isArray(src.texPatches) ? { texPatches: src.texPatches as TexPatch[] } : {}),
   };
+}
+
+// Serialize the entire read-modify-write operation across CLI and studio processes.
+export async function withReviewWrite<T>(paths: StatePaths, action: () => T | Promise<T>): Promise<T> {
+  const lock = join(paths.stateDir, ".write-lock");
+  const owner = join(lock, String(process.pid));
+  const deadline = Date.now() + 10000;
+  mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+  for (;;) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`Review busy. Retry after the other writer finishes (${lock}).`);
+    try {
+      if (!lstatSync(lock).isDirectory()) throw new Error(`Invalid review lock at ${lock}`);
+      const [pid] = readdirSync(lock);
+      if (pid && /^[1-9]\d*$/.test(pid)) {
+        try {
+          process.kill(Number(pid), 0);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+            // The PID-specific name prevents a second waiter from unlocking a new owner.
+            unlinkSync(join(lock, pid));
+            rmdirSync(lock);
+          }
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    await delay(20);
+  }
+  try {
+    writeFileSync(owner, "");
+    return await action();
+  } finally {
+    if (existsSync(owner)) unlinkSync(owner);
+    rmdirSync(lock);
+  }
 }
 
 export function atomicWrite(filePath: string, content: string | Buffer): void {
@@ -400,6 +444,7 @@ export function formatAnnotationsMarkdown(items: Annotation[]): string {
       lines.push(`- ${tag} (${color}) > "${quote}"`);
       if (note) lines.push(`  - Comment: ${note}`);
     }
+    lines.push(`  - ID: \`${item.id}\` · ${item.resolved ? "Resolved" : "Open"}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -531,18 +576,27 @@ export function saveAnnotations(paths: StatePaths, items: Annotation[], write = 
   write(paths.annotationsMd, formatAnnotationsMarkdown(ordered));
 }
 
+export function setAnnotationResolved(paths: StatePaths, id: string, resolved: boolean): Annotation[] | null {
+  const items = loadAnnotations(paths);
+  const item = items.find((a) => a.id === id);
+  if (!item) return null;
+  item.resolved = resolved;
+  saveAnnotations(paths, items);
+  return items;
+}
+
 export function saveDraft(paths: StatePaths, draft: DraftState, write = atomicWrite): void {
   write(paths.draftJson, `${JSON.stringify(draft, null, 2)}\n`);
   write(paths.draftMd, formatDraftMarkdown(draft));
 }
 
-export function formatFeedbackBundle(paths: StatePaths): string {
-  const anns = loadAnnotations(paths);
+export function formatFeedbackBundle(paths: StatePaths, includeResolved = false): string {
+  const anns = loadAnnotations(paths).filter((a) => includeResolved || !a.resolved);
   const draft = loadDraft(paths);
   return [
     "# Galley Feedback Bundle",
     "",
-    formatAnnotationsMarkdown(anns).trim(),
+    anns.length || includeResolved ? formatAnnotationsMarkdown(anns).trim() : "# Galley Review Annotations\n\n_No open annotations._",
     "",
     "---",
     "",

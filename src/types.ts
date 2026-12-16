@@ -1,4 +1,5 @@
 export interface Annotation {
+  resolved?: boolean;
   id: string;
   kind?: "highlight" | "edit" | "region";
   targetKind?: "html" | "pdf" | "latex";

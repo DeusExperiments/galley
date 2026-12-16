@@ -32,6 +32,7 @@ import {
   type SyncTexDocument,
 } from "./latex/synctex.js";
 import {
+  isAnnotationList,
   loadAnnotations,
   loadDraft,
   mergeAnnotations,
@@ -40,9 +41,11 @@ import {
   resolveStatePaths,
   saveAnnotations,
   saveDraft,
+  setAnnotationResolved,
   sortAnnotations,
+  withReviewWrite,
 } from "./state.js";
-import type { Annotation, DraftState } from "./types.js";
+import type { DraftState } from "./types.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const ALLOWED_ORIGIN_RE = /^(?:null|https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?)$/;
@@ -204,7 +207,7 @@ function corsHeaders(req: IncomingMessage): Record<string, string> {
     return {
       "Access-Control-Allow-Origin": origin,
       Vary: "Origin",
-      "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
     };
   }
@@ -626,38 +629,44 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
 
     if (cleanPath === "/api/annotations") {
-      if (method === "GET") {
-        const items = await enqueueWrite(() => loadAnnotations(statePaths));
-        sendJson(req, res, 200, { annotations: items });
-        return;
-      }
-      if (method === "POST" || method === "PUT") {
+      try {
+        if (method === "GET") {
+          const annotations = await enqueueWrite(() => loadAnnotations(statePaths));
+          return sendJson(req, res, 200, { annotations });
+        }
+        if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
+          return sendText(res, 405, "Method Not Allowed");
+        }
         const parsed = await readJsonBody(req);
-        if (!parsed.ok) {
-          sendText(res, parsed.code, parsed.error);
-          return;
+        if (!parsed.ok) return sendText(res, parsed.code, parsed.error);
+        const payload = parsed.data as Record<string, unknown> | null;
+        const { id, resolved } = payload ?? {};
+        const items = Array.isArray(payload) ? payload : payload?.annotations;
+        if (method === "PATCH") {
+          if (typeof id !== "string" || !id.trim() || typeof resolved !== "boolean") {
+            return sendText(res, 400, "Expected an annotation ID and boolean resolved flag");
+          }
+          const annotations = await enqueueWrite(() => withReviewWrite(statePaths, () =>
+            setAnnotationResolved(statePaths, id, resolved)));
+          if (!annotations) return sendText(res, 404, "Unknown annotation ID");
+          scheduleHumanAutosave();
+          return sendJson(req, res, 200, { ok: true, annotations });
         }
-        const payload = parsed.data as Record<string, unknown> | Annotation[];
-        const items = Array.isArray(payload)
-          ? payload
-          : payload && typeof payload === "object" && Array.isArray(payload.annotations)
-            ? (payload.annotations as Annotation[])
-            : null;
-        if (!items || !items.every((x) => x && typeof x === "object")) {
-          sendText(res, 400, "Expected list of annotation objects");
-          return;
-        }
-        const finalItems = await enqueueWrite(() => {
-          const merged =
-            method === "PUT" ? sortAnnotations(items) : mergeAnnotations(loadAnnotations(statePaths), items);
+        if (!isAnnotationList(items)) return sendText(res, 400, "Expected annotations with unique IDs");
+        const annotations = await enqueueWrite(() => withReviewWrite(statePaths, () => {
+          const existing = loadAnnotations(statePaths);
+          // A stale full save must not undo a CLI or another tab's decision.
+          const status = new Map(existing.map(a => [a.id, a.resolved]));
+          for (const item of items) if (status.has(item.id)) item.resolved = status.get(item.id);
+          const merged = method === "PUT" ? sortAnnotations(items) : mergeAnnotations(existing, items);
           saveAnnotations(statePaths, merged);
           return merged;
-        });
+        }));
         scheduleHumanAutosave();
-        sendJson(req, res, 200, { ok: true, count: finalItems.length, annotations: finalItems });
-        return;
+        sendJson(req, res, 200, { ok: true, count: annotations.length, annotations });
+      } catch (error) {
+        sendText(res, 500, (error as Error).message);
       }
-      sendText(res, 405, "Method Not Allowed");
       return;
     }
 
