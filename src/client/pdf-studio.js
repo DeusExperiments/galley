@@ -556,6 +556,73 @@ async function openTexSourceEditor(texFile, texLine, x, y) {
   ta.focus();
 }
 
+let selectionFrame;
+let selectionDrag;
+
+function queueSelectionInGap(ev) {
+  if (ev.buttons !== 1 || !document.caretPositionFromPoint) return;
+  cancelAnimationFrame(selectionFrame);
+  if (boxMode || ev.shiftKey) return;
+  const { currentTarget: layer, target, clientX, clientY } = ev;
+  const drag = selectionDrag ??= {};
+  selectionFrame = requestAnimationFrame(() => adjustSelectionInGap(layer, drag, target, clientX, clientY));
+}
+
+function adjustSelectionInGap(layer, drag, target, clientX, clientY) {
+  const sel = window.getSelection();
+  if (!layer.isConnected || !sel) return;
+  const start = drag.start;
+  if (!layer.contains(start?.offsetNode ?? sel.anchorNode)) return;
+  const end = gapCaret(layer, drag, target, clientX, clientY);
+  if (start) {
+    const focus = end ?? document.caretPositionFromPoint(clientX, clientY);
+    if (focus && layer.contains(focus.offsetNode)) {
+      sel.setBaseAndExtent(start.offsetNode, start.offset, focus.offsetNode, focus.offset);
+    }
+  } else if (end) {
+    sel.extend(end.offsetNode, end.offset);
+  }
+}
+
+function gapCaret(layer, drag, target, clientX, clientY) {
+  if (target.matches("span")) {
+    const hit = target.getBoundingClientRect();
+    if (clientY >= hit.top && clientY <= hit.bottom && clientX >= hit.left && clientX <= hit.right) return;
+  }
+
+  // Keep the first gap's coordinates and offset for scrolling during this drag.
+  const bounds = layer.getBoundingClientRect();
+  if (drag.layer !== layer || drag.scale !== scale) {
+    drag.layer = layer;
+    drag.scale = scale;
+    drag.bounds = bounds;
+    drag.rects = Array.from(layer.querySelectorAll("span"), (span) => span.getBoundingClientRect());
+  }
+  const dxScroll = bounds.left - drag.bounds.left;
+  const dyScroll = bounds.top - drag.bounds.top;
+  const x = clientX - dxScroll;
+  const y = clientY - dyScroll;
+  let nearest;
+  let minY = Infinity;
+  let minX = Infinity;
+  for (const r of drag.rects) {
+    if (!r.width || !r.height) continue;
+    const dx = Math.max(r.left - x, x - r.right, 0);
+    const dy = Math.max(r.top - y, y - r.bottom, 0);
+    if (dy < minY || (dy === minY && dx < minX)) {
+      minY = dy;
+      minX = dx;
+      nearest = r;
+    }
+  }
+  if (!nearest) return;
+  const caret = document.caretPositionFromPoint(
+    Math.max(nearest.left + 1, Math.min(x, nearest.right - 1)) + dxScroll,
+    (nearest.top + nearest.bottom) / 2 + dyScroll,
+  );
+  if (caret && layer.contains(caret.offsetNode)) return caret;
+}
+
 function captureSelectionOnPage(pageNum) {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
@@ -926,6 +993,7 @@ async function renderPdf() {
 
     const textLayer = document.createElement("div");
     textLayer.className = "textLayer";
+    textLayer.addEventListener("mousemove", queueSelectionInGap);
 
     const annLayer = document.createElement("div");
     annLayer.className = "pdf-ann-layer";
@@ -1049,8 +1117,17 @@ rebuildBtn.addEventListener("click", async () => {
 viewerScroll.addEventListener("scroll", syncCurrentPageFromScroll, { passive: true });
 viewerScroll.addEventListener("scrollend", () => { pageJump = null; });
 document.addEventListener("mousedown", (ev) => {
+  cancelAnimationFrame(selectionFrame);
+  selectionDrag = null;
   if (activePopup && !activePopup.contains(ev.target)) closePopup();
+  if (ev.button !== 0 || boxMode || ev.shiftKey || !document.caretPositionFromPoint) return;
+  const layer = ev.target.closest(".textLayer");
+  if (!layer) return;
+  // A native drag from whitespace can start at the end of the entire page.
+  selectionDrag = {};
+  selectionDrag.start = gapCaret(layer, selectionDrag, ev.target, ev.clientX, ev.clientY);
 });
+document.addEventListener("mouseup", () => { selectionDrag = null; });
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") closePopup();
 });

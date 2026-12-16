@@ -32,6 +32,7 @@ function openViewer(render = () => ({ cancel() {} }), renderText = async () => {
   }
   const initialRender = runInNewContext(script.replace(/^import \* as pdfjsLib .*;/, ""), {
     document, window, pdfjsLib, IntersectionObserver, fetch: async () => ({ ok: false }),
+    requestAnimationFrame: schedule, cancelAnimationFrame: clearImmediate,
     setTimeout: schedule, clearTimeout: clearImmediate,
   });
   return { document, window, initialRender, notify };
@@ -111,5 +112,76 @@ describe("PDF viewer", () => {
     viewer.dispatchEvent(new window.Event("scroll"));
     assert.equal(document.getElementById("pdf-cur-page").textContent, "3");
     assert.equal(document.querySelector(".pdf-page-chip.active").dataset.page, "3");
+  });
+  it("keeps a margin drag on the selected line even when the next line is wider", async () => {
+    const { document, window, initialRender } = openViewer();
+    await initialRender;
+    const layer = document.querySelector(".textLayer");
+    layer.innerHTML = "<span>first</span><span>second line</span>";
+    const [first, second] = layer.children;
+    let top = 0;
+    let reads = 0;
+    layer.getBoundingClientRect = () => ({ left: 0, top });
+    first.getBoundingClientRect = () => ({ left: 20, right: 60, top, bottom: top + 10, width: 40, height: 10 });
+    second.getBoundingClientRect = () => {
+      reads++;
+      return { left: 0, right: 100, top: top + 12, bottom: top + 22, width: 100, height: 10 };
+    };
+    let endpoint;
+    window.getSelection = () => ({ anchorNode: first.firstChild, extend: (node, offset) => { endpoint = offset; } });
+    document.caretPositionFromPoint = (x, y) => {
+      assert.ok(x > 20 && x < 60 && y > top && y < top + 10);
+      return { offsetNode: first.firstChild, offset: x < 40 ? 0 : 5 };
+    };
+    function move(clientX, target = layer) {
+      target.dispatchEvent(Object.assign(new window.Event("mousemove", { bubbles: true }), {
+        buttons: 1, clientX, clientY: top + 5,
+      }));
+    }
+    move(90);
+    move(30, first);
+    await setImmediate();
+    assert.equal(endpoint, undefined, "the previous margin correction must not override native selection");
+    move(90);
+    await setImmediate();
+    assert.equal(endpoint, 5);
+    top = -15;
+    move(5);
+    await setImmediate();
+    assert.equal(endpoint, 0);
+    assert.equal(reads, 1, "scrolling reuses measured spans");
+    document.dispatchEvent(new window.Event("mouseup"));
+    move(90);
+    await setImmediate();
+    assert.equal(reads, 2, "a new drag measures the text again");
+  });
+
+  it("anchors a drag from the left margin at the first character of the line", async () => {
+    const { document, window, initialRender } = openViewer();
+    await initialRender;
+    const layer = document.querySelector(".textLayer");
+    layer.innerHTML = "<span>Gradient descent</span><span>Another paragraph</span>";
+    const [first, last] = layer.children;
+    first.getBoundingClientRect = () => ({ left: 20, right: 100, top: 0, bottom: 10, width: 80, height: 10 });
+    last.getBoundingClientRect = () => ({ left: 10, right: 110, top: 20, bottom: 30, width: 100, height: 10 });
+    const selection = {
+      anchorNode: last.firstChild, anchorOffset: 17, focusNode: first.firstChild, focusOffset: 8,
+      setBaseAndExtent(node, offset, end, endOffset) {
+        Object.assign(this, { anchorNode: node, anchorOffset: offset, focusNode: end, focusOffset: endOffset });
+      },
+    };
+    window.getSelection = () => selection;
+    document.caretPositionFromPoint = (x) => ({ offsetNode: first.firstChild, offset: x < 22 ? 0 : 8 });
+    layer.dispatchEvent(Object.assign(new window.Event("mousedown", { bubbles: true }), {
+      button: 0, clientX: 18, clientY: 5,
+    }));
+    first.dispatchEvent(Object.assign(new window.Event("mousemove", { bubbles: true }), {
+      buttons: 1, clientX: 60, clientY: 5,
+    }));
+    document.dispatchEvent(new window.Event("mouseup"));
+    await setImmediate();
+    assert.ok(selection.anchorNode === first.firstChild);
+    assert.equal(selection.anchorOffset, 0);
+    assert.equal(selection.focusOffset, 8);
   });
 });
