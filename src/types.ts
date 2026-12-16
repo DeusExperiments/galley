@@ -24,6 +24,25 @@ export interface Annotation {
   [key: string]: unknown;
 }
 
+export interface Proposal {
+  id: string;
+  title: string;
+  file: string;
+  original: string;
+  replacement: string;
+  annotationIds: string[];
+  noteHash: string;
+  documentId?: string;
+  approvalHash?: string;
+  page?: number;
+  status: "pending" | "approved" | "accepted" | "rejected" | "superseded";
+  previousId?: string;
+  version?: number;
+  summary?: string;
+  comments: string[];
+  createdAt: number;
+}
+
 export interface DraftMeta {
   title?: string;
   titleHtml?: string;

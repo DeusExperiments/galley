@@ -10,6 +10,7 @@ import type {
   DraftState,
   HeadingEdit,
   InsertedParagraph,
+  Proposal,
   TexPatch,
 } from "./types.js";
 
@@ -662,12 +663,144 @@ export function saveDraft(paths: StatePaths, draft: DraftState, write = atomicWr
   write(paths.draftMd, formatDraftMarkdown(draft));
 }
 
+export function proposalPath(paths: StatePaths, id: string): string {
+  if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid proposal ID");
+  return join(paths.stateDir, "proposals", id + ".json");
+}
+
+export function validateProposal(p: Partial<Proposal>): asserts p is Proposal {
+  const strings = (xs: unknown) => Array.isArray(xs) && xs.every(x => typeof x === "string" && x.trim());
+  if (!p || typeof p.id !== "string" || typeof p.file !== "string" || !/\.(?:tex|html?|pdf)$/i.test(p.file) ||
+      typeof p.title !== "string" || !p.title.trim() || typeof p.original !== "string" || !p.original.trim() ||
+      typeof p.replacement !== "string" || p.original === p.replacement ||
+      !strings(p.annotationIds) || !strings(p.comments) || typeof p.noteHash !== "string" ||
+      [p.documentId, p.approvalHash].some(value => value !== undefined && (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))) ||
+      !p.status || !["pending", "approved", "accepted", "rejected", "superseded"].includes(p.status) || !Number.isFinite(p.createdAt) ||
+      (p.previousId !== undefined && (typeof p.previousId !== "string" || p.previousId === p.id)) ||
+      (p.summary !== undefined && typeof p.summary !== "string") ||
+      (p.version !== undefined && (!Number.isSafeInteger(p.version) || p.version < 1)) ||
+      (p.page !== undefined && (!Number.isSafeInteger(p.page) || p.page < 1))) {
+    throw new Error("Invalid proposal. Provide a title, file, exact original and distinct replacement.");
+  }
+}
+
+export function loadProposals(paths: StatePaths): Proposal[] {
+  const dir = join(paths.stateDir, "proposals");
+  if (!existsSync(dir)) return [];
+  const items = readdirSync(dir).filter(f => f.endsWith(".json")).map(file => {
+    const p: Partial<Proposal> = JSON.parse(readFileSync(join(dir, file), "utf8"));
+    validateProposal(p);
+    if (proposalPath(paths, p.id) !== join(dir, file)) throw new Error("Proposal ID mismatch");
+    return p;
+  }).sort((a, b) => b.createdAt - a.createdAt);
+  // One atomic write adds a version, leaving the old draft and its comments intact.
+  const previous = new Set(items.map(p => p.previousId));
+  for (const item of items) if (previous.has(item.id)) item.status = "superseded";
+  return items.filter(p => !paths.documentId || !p.documentId || p.documentId === paths.documentId);
+}
+
+export function findProposal(paths: StatePaths, id: unknown): Proposal {
+  const p = loadProposals(paths).find(item => item.id === id);
+  if (!p) throw new Error("Unknown proposal");
+  return p;
+}
+
 export function hashJson(value: unknown) {
   return hashSource(JSON.stringify(value));
 }
 
+export function sourcePath(root: string, file: string, paths: StatePaths) {
+  if (file.split(/[/\\]/).some(part => !part || part.startsWith(".") || part === "node_modules" || part === "dist")) {
+    throw new Error("Expected a project-relative source file");
+  }
+  const base = realpathSync(root);
+  const path = resolve(base, file);
+  if (!path.startsWith(base + sep) || path.startsWith(paths.baseDir + sep) ||
+      realpathSync(path) !== path || !statSync(path).isFile()) {
+    throw new Error("Invalid or linked proposal source");
+  }
+  return path;
+}
+
 export function hashSource(source: string | Buffer) {
   return createHash("sha256").update(source).digest("hex");
+}
+
+export function noteHash(notes: Annotation[]) {
+  return hashJson(notes.map(({ resolved, ...content }) => content));
+}
+
+export function notesChanged(p: Proposal, linked: Annotation[]) {
+  return linked.length !== p.annotationIds.length || (noteHash(linked) !== p.noteHash && hashJson(linked) !== p.noteHash);
+}
+
+export function approvalHash(p: Proposal, sourceHash: string, engine?: string) {
+  const context = /\.tex$/i.test(p.file) ? hashJson([sourceHash, engine]) : sourceHash;
+  return hashJson([p.documentId, context, p.id, p.file, p.original, p.replacement, p.annotationIds, p.noteHash]);
+}
+
+export function htmlEdits({ meta, headings, blocks, inserts, sections }: DraftState) {
+  if (Object.keys(meta).length || Object.keys(headings).length || Object.keys(blocks).length || inserts.length || sections.length) {
+    return { meta, headings, blocks, inserts, sections };
+  }
+}
+
+export function reviewSourceHash(file: string, paths: StatePaths, hashes = new Map<string, string>(), draft?: DraftState) {
+  const digest = (name: string) => {
+    if (!hashes.has(name)) {
+      const path = sourcePath(paths.rootDir, name, paths);
+      hashes.set(name, /\.pdf$/i.test(path) ? String(statSync(path, { bigint: true }).ctimeNs) : hashSource(readFileSync(path)));
+    }
+    return hashes.get(name)!;
+  };
+  let target = digest(file);
+  if (/\.tex$/i.test(file)) {
+    const entry = (paths.entry ?? file).replace(/\.pdf$/i, ".tex");
+    const context = "\0" + entry;
+    if (!hashes.has(context)) {
+      const pdf = join(paths.rootDir, entry.replace(/\.tex$/i, ".pdf"));
+      const inputs = Array.from(latexFiles(paths.rootDir, paths.baseDir, pdf), ({ path, size, ctimeNs }) => {
+        const name = relative(paths.rootDir, path);
+        return [name, size > 1024n * 1024n ? String(ctimeNs) : digest(name)];
+      });
+      hashes.set(context, hashJson([realpathSync(paths.rootDir), entry, inputs, (draft ?? loadDraft(paths)).texPatches ?? []]));
+    }
+    return hashJson([target, hashes.get(context)]);
+  }
+  if (file === "index.html") {
+    const edits = htmlEdits(draft ?? loadDraft(paths));
+    if (edits) target = hashJson([target, edits]);
+  }
+  // Preserve existing approvals at their original location, never in a moved copy.
+  const live = paths.entry && documentId(paths.rootDir, paths.entry);
+  return live && live !== paths.documentId ? hashJson([live, target]) : target;
+}
+
+function proposalNotes(p: Proposal, notes: Annotation[]) {
+  return p.annotationIds.flatMap(id => notes.find(a => a.id === id) ?? []);
+}
+
+export function proposalReview(p: Proposal, notes: Annotation[], paths: StatePaths, hashes = new Map<string, string>(), engine?: string) {
+  const linked = proposalNotes(p, notes);
+  const tex = /\.tex$/i.test(p.file);
+  const draft = tex && (p.status === "pending" || p.status === "approved") ? loadDraft(paths) : undefined;
+  let sourceHash;
+  if (p.status !== "accepted" && p.status !== "rejected") {
+    try {
+      sourceHash = reviewSourceHash(p.file, paths, hashes, draft);
+    } catch (err) {
+      // A removed file must not prevent the author rejecting its stale proposal.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+  const changedNotes = (p.status === "pending" || p.status === "approved") && notesChanged(p, linked);
+  const stale = changedNotes || Boolean(p.status === "approved" && p.documentId && p.approvalHash &&
+    (!sourceHash || p.approvalHash !== approvalHash(p, sourceHash, engine)));
+  const queued = [...new Set(draft?.texPatches?.map(patch => patch.file))];
+  // Revision requests edit text and can be handed to an agent with no TeX installation.
+  const revisionHash = hashJson([p, linked, sourceHash]);
+  const reviewHash = tex && engine ? hashJson([revisionHash, engine]) : revisionHash;
+  return { linked, sourceHash, stale, changedNotes, queued, reviewHash, revisionHash, engine: tex ? engine : undefined };
 }
 
 export function formatFeedbackBundle(paths: StatePaths, includeResolved = false): string {
@@ -675,9 +808,13 @@ export function formatFeedbackBundle(paths: StatePaths, includeResolved = false)
   const draft = loadDraft(paths);
   const hasAnnotations = existsSync(paths.annotationsJson);
   const hasDraft = existsSync(paths.draftJson);
-  if (!hasAnnotations && !hasDraft) {
+  const proposals = loadProposals(paths);
+  if (!hasAnnotations && !hasDraft && !proposals.length) {
     throw new Error(`No annotations.json or draft.json in ${paths.stateDir}. Check --state-dir or save feedback in the studio first.`);
   }
+  const hashes = new Map<string, string>();
+  const visible = proposals.filter(p => includeResolved || p.status === "pending" || p.status === "approved" ||
+    (p.status === "rejected" && p.comments.length && anns.some(a => !a.resolved && p.annotationIds.includes(a.id))));
   return [
     "# Galley Feedback Bundle",
     ...(paths.stateDir !== paths.baseDir ? [`Review files under --state-dir: \`${relative(paths.baseDir, paths.stateDir)}\``] : []),
@@ -689,6 +826,14 @@ export function formatFeedbackBundle(paths: StatePaths, includeResolved = false)
     "---",
     "",
     hasDraft ? formatDraftMarkdown(draft).trim() : "_No draft.json file._",
+    ...(visible.length ? ["", "# Editorial proposals", ...visible.flatMap(p => [
+        `- ${p.title} (${p.status}) · v${p.version ?? 1} · ${p.file} · ID: \`${p.id}\` · Notes: ${p.annotationIds.join(", ") || "none"}`,
+        ...((p.status === "pending" || p.status === "approved") && notesChanged(p, proposalNotes(p, anns))
+          ? ["  - Linked notes changed or were removed. Submit a new proposal using the current notes."]
+          : p.status === "pending" && p.comments.length ? [`  - reviewHash: \`${proposalReview(p, anns, paths, hashes).revisionHash}\``] : []),
+        ...(p.summary ? ["  - " + p.summary] : []),
+        ...p.comments.map(c => "  - Comment: " + c),
+      ])] : []),
     "",
   ].join("\n");
 }

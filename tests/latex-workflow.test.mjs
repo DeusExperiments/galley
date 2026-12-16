@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { decideProposal, prepareProposal, submitProposal } from "../dist/proposals.js";
 import {
   applyTexWindowEdit,
   bakeArticle,
@@ -128,7 +129,7 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
     assert.ok(!existsSync(join(out, "main.tex")));
   });
 
-  it("keeps standalone feedback and version history out of fresh and reused HTML and TeX exports", async t => {
+  it("keeps standalone feedback and proposals out of fresh and reused HTML and TeX exports", async t => {
     for (const file of ["index.html", "main.tex"]) {
       const dir = mkdtempSync(join(tmpdir(), "galley-bundle-"));
       t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -138,13 +139,17 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
       const verify = () => html ? verifyArticle({ articleDir: outDir, strict: true }) : verifyLatex({ projectDir: outDir, strict: true });
       writeFileSync(join(dir, file), html ? "<main><p>Article</p></main>" : "Article");
       const run = (...args) => execFileSync(process.execPath, [CLI, ...args], { cwd: dir });
-      saveAnnotations(resolveStatePaths(dir, ".galley", file, true), [{ id: "one", quote: "Article", note: "Secret" }]);
+      const change = { file, title: "Draft", original: "Article", replacement: "Private" };
+      writeFileSync(join(dir, "change.json"), JSON.stringify(change));
+      run("propose", ".", "change.json");
       run("feedback", ".", "--out", "feedback.md");
       run("history", "save", ".");
       writeFileSync(join(dir, "history.json"), run("history", "list", ".", "--json"));
       writeFileSync(join(dir, "changes.md"), run("history", "diff", ".", "rev_0001"));
       writeFileSync(join(dir, "changes.json"), run("history", "diff", ".", "rev_0001", "--json"));
       writeFileSync(join(dir, "copied.md"), "### Annotations on My article\n\n- **¶1** > \"Text\"\n  - Comment: Private");
+      writeFileSync(join(dir, "handoff.txt"), "Revise this proposed passage using the saved comments. Preserve unrelated content and markup.\nPrivate");
+      writeFileSync(join(dir, "revision"), JSON.stringify({ summary: "Reword", edits: [{ original: "Private", replacement: "Secret" }] }));
       writeFileSync(join(dir, "galley-annotations.json"), '[{"id":"one","quote":"Article","note":"Secret"}]');
       writeFileSync(join(dir, "renamed.json"), '[{"id":"one","quote":"Article","note":"Secret","paraNum":2}]');
       writeFileSync(join(dir, "quotes.json"), '[{"id":"weekly","quote":"Public","note":"Public attribution","page":3}]');
@@ -158,8 +163,8 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
       assert.doesNotMatch(cli.stderr, /Secret|quotes\.json/);
       assert.ok(!cli.stderr.includes(dir));
       assert.ok(existsSync(join(outDir, "feedback.json")));
-      for (const name of ["feedback.md", "galley-annotations.json", "renamed.json",
-        "history.json", "changes.md", "changes.json", "copied.md"]) {
+      for (const name of ["change.json", "feedback.md", "revision", "galley-annotations.json", "renamed.json",
+        "history.json", "changes.md", "changes.json", "copied.md", "handoff.txt"]) {
         const target = join(outDir, name);
         assert.ok(!existsSync(target), name);
         writeFileSync(target, readFileSync(join(dir, name)));
@@ -274,6 +279,56 @@ describe("galley LaTeX workflow (bake, verify, scoped source edits, live compile
     const errors = report => report.checks.filter(c => ["privacy-leaks", "claim-ledger"].includes(c.name)).flatMap(c => c.errors);
     assert.deepEqual(errors(latex), errors(html));
     assert.match(errors(latex).join(" "), /AGENTS.md.*missing required fields.*duplicate claim id/);
+  });
+
+  it("requires a compiled proposal target and settles fresh cross-references before applying", async (t) => {
+    if (detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+    const rootDir = mkdtempSync(join(tmpdir(), "galley-tex-target-"));
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const paths = resolveStatePaths(rootDir);
+    const project = { rootDir, paths, texEntry: "main.tex", engine: "pdflatex", canApply: true };
+    writeFileSync(join(rootDir, "main.tex"), [
+      "\\documentclass{article}", "\\begin{document}", "\\input{sections/chapter}",
+      "See Section~\\ref{sec:one}.", "\\end{document}",
+    ].join("\n"));
+    mkdirSync(join(rootDir, "sections"));
+    const file = "sections/chapter.tex";
+    const section = "\\section{Alpha}\\label{sec:one}";
+    for (const name of [file, "chapter.tex"]) writeFileSync(join(rootDir, name), section);
+    const propose = (file, replacement) => submitProposal(rootDir, paths, { title: "Edit", file, original: "Alpha", replacement });
+    const unused = propose("chapter.tex", "\\UndefinedControlSequence");
+    await assert.rejects(prepareProposal(project, unused, "preview"), /not used to build/);
+    await assert.rejects(decideProposal(project, unused, "approve-and-apply"), /not used to build/);
+    assert.equal(readFileSync(join(rootDir, "chapter.tex"), "utf8"), section);
+    await assert.rejects(prepareProposal(project, propose(file, "\\ref{missing}"), "preview"), /undefined/);
+    await decideProposal(project, propose(file, "Beta"), "approve-and-apply");
+    assert.match(readFileSync(join(rootDir, file), "utf8"), /Beta/);
+    assert.doesNotMatch(readFileSync(join(rootDir, "main.log"), "utf8"), /undefined references/);
+  });
+
+  it("rejects a stale proposal build when another included source changes", async (t) => {
+    if (detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+    const rootDir = mkdtempSync(join(tmpdir(), "galley-tex-stale-"));
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const paths = resolveStatePaths(rootDir);
+    const project = { rootDir, paths, texEntry: "main.tex", engine: "pdflatex", canApply: true };
+    const source = "\\documentclass{article}\\begin{document}Alpha. \\input{chapter}\\end{document}";
+    writeFileSync(join(rootDir, "main.tex"), source);
+    writeFileSync(join(rootDir, "chapter.tex"), "Old chapter.");
+    saveAnnotations(paths, [{ id: "one", note: "Change Alpha" }]);
+    const p = submitProposal(rootDir, paths, {
+      title: "Edit", file: "main.tex", original: "Alpha", replacement: "Beta", annotationIds: ["one"],
+    });
+    const applying = decideProposal(project, p, "approve-and-apply");
+    writeFileSync(join(rootDir, "chapter.tex"), "New chapter.");
+    await assert.rejects(applying, /changed during build.*chapter\.tex/);
+    assert.equal(readFileSync(join(rootDir, "main.tex"), "utf8"), source);
+    assert.equal(existsSync(join(rootDir, "main.pdf")), false);
+    assert.ok(!loadAnnotations(paths)[0].resolved);
+    const retry = decideProposal(project, p, "approve-and-apply");
+    writeFileSync(join(rootDir, "main.aux"), "An unrelated build");
+    await retry;
+    assert.ok(loadAnnotations(paths)[0].resolved);
   });
 
   it("bakes queued texPatches cleanly, verifies privacy/assets/diagnostics, and guards path traversal", async () => {

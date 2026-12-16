@@ -5,6 +5,7 @@ import { basename, dirname, extname, join, normalize, resolve, sep } from "node:
 import { fileURLToPath } from "node:url";
 import {
   captureRevision,
+  computeWordDiff,
   diffRevisions,
   formatDiffMarkdown,
   getRevision,
@@ -15,10 +16,12 @@ import {
   restorableFiles,
   restoreRevision,
 } from "./history.js";
+import { decideProposal, matchesEntry, prepareProposal } from "./proposals.js";
 import {
   applyTexWindowEdit,
   compileLatex,
   detectLatexEntry,
+  detectTexEngine,
   readTexWindow,
 } from "./latex/compiler.js";
 import {
@@ -32,14 +35,17 @@ import {
 } from "./latex/synctex.js";
 import {
   isAnnotationList,
+  findProposal,
   hashJson,
   hashSource,
   isDraftInput,
   loadAnnotations,
   loadDraft,
+  loadProposals,
   mergeAnnotations,
   mergeDraft,
   normalizeDraft,
+  proposalReview,
   resolveStatePaths,
   saveAnnotations,
   saveDraft,
@@ -262,6 +268,9 @@ export function injectStudioAssets(html: string, projectId = "", stateDir?: stri
 
 export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const review = resolveReviewProject(opts, true);
+  if (review.texEntry && existsSync(join(review.rootDir, review.texEntry))) {
+    review.engine = detectTexEngine(review.engine) ?? undefined;
+  }
   const { rootDir, paths: statePaths, mode: serverMode } = review;
   const isPdfLike = serverMode === "pdf" || serverMode === "latex";
   const texEntry = serverMode === "latex" ? review.texEntry : null;
@@ -614,6 +623,78 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       }
       sendText(res, 405, "Method Not Allowed");
       return;
+    }
+
+    if (cleanPath === "/api/proposals" || cleanPath.startsWith("/api/proposals/")) {
+      const origin = req.headers.origin;
+      if ((origin && origin !== `http://${req.headers.host}`) || req.headers["sec-fetch-site"] === "cross-site") {
+        return sendText(res, 403, "Disallowed origin");
+      }
+      const find = (id: unknown, expected?: unknown) => {
+        const p = findProposal(statePaths, id);
+        if (!matchesEntry(p, review.entry, rootDir)) throw new Error("Open the matching document.");
+        const current = expected === undefined ? undefined : proposalReview(p, loadAnnotations(statePaths), statePaths, undefined, review.engine);
+        if (expected !== current?.reviewHash) {
+          throw new Error("Review changed. Reopen Proposals and check the latest version.");
+        }
+        return { p, sourceHash: current?.sourceHash, revisionHash: current?.revisionHash };
+      };
+      try {
+        if (method === "GET" && cleanPath === "/api/proposals") {
+          const notes = loadAnnotations(statePaths);
+          const hashes = new Map<string, string>();
+          return sendJson(req, res, 200, {
+            proposals: loadProposals(statePaths).filter(p => matchesEntry(p, review.entry, rootDir)).map(p => ({
+              ...p, ...proposalReview(p, notes, statePaths, hashes, review.engine), canApply: review.canApply && !/\.pdf$/i.test(p.file),
+            })),
+            canApply: review.canApply,
+          });
+        }
+        const match = cleanPath.match(/^\/api\/proposals\/([^/]+)\/(preview|diff)$/);
+        if (method === "GET" && match) {
+          const { p, sourceHash } = find(match[1], req.headers["x-galley-review"]);
+          const params = new URL(rawUrl, "http://localhost").searchParams;
+          if (match[2] === "diff") {
+            const before = params.get("previous") === "1" ? find(p.previousId).p.replacement : p.original;
+            return sendJson(req, res, 200, computeWordDiff(before, p.replacement));
+          }
+          const original = params.get("original") === "1";
+          if (original && activePdfPath) return sendPdfWithRange(req, res, activePdfPath, false);
+          const { preview } = await prepareProposal(review, p, original ? "original" : "preview", sourceHash);
+          if (typeof preview === "string") return sendText(res, 200, preview);
+          res.writeHead(200, { "Content-Type": "application/pdf", "Cache-Control": "no-store" });
+          res.end(preview);
+          return;
+        }
+        if (method !== "POST" || cleanPath !== "/api/proposals") return sendText(res, 405, "Method Not Allowed");
+        if (req.headers["content-type"]?.split(";")[0] !== "application/json") return sendText(res, 415, "Expected JSON");
+        const parsed = await readJsonBody(req);
+        if (!parsed.ok) return sendText(res, parsed.code, parsed.error);
+        const { id, action, comment, reviewHash } = (parsed.data ?? {}) as Record<string, unknown>;
+        const updated = await enqueueWrite(async () => {
+          const { p, sourceHash } = find(id, reviewHash ?? null);
+          const capture = () => captureRevision({
+            entry: review.entry, rootDir, stateDir: statePaths.stateDir, author: "human", trigger: "autosave",
+            pdfPath: activePdfPath ?? undefined,
+          });
+          const applying = action === "apply" || action === "approve-and-apply";
+          if ((applying || action === "approve" || action === "renew") && !sourceHash) throw new Error("Missing proposal source.");
+          if (applying && enableHistory && review.canApply) capture();
+          await decideProposal(review, p, action, comment, sourceHash);
+          if (action === "comment") {
+            const { reviewHash, revisionHash } = proposalReview(p, loadAnnotations(statePaths), statePaths, undefined, review.engine);
+            return { reviewHash, revisionHash };
+          }
+          if (applying && enableHistory) {
+            // This write already includes the typeset PDF and its history entry.
+            suppressWatchUntil = Date.now() + 250;
+            capture();
+          }
+        });
+        return sendJson(req, res, 200, { ok: true, ...updated });
+      } catch (err) {
+        return sendText(res, 409, (err as Error).message);
+      }
     }
 
     if (cleanPath === "/api/annotations") {

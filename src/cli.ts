@@ -10,11 +10,12 @@ import {
   restoreRevision,
 } from "./history.js";
 import { initArticle } from "./init.js";
+import { decideProposal, submitProposal } from "./proposals.js";
 import { bakeLatex } from "./latex/bake.js";
 import { detectLatexEntry } from "./latex/compiler.js";
 import { verifyLatex } from "./latex/verify.js";
 import { resolveReviewProject, startServer } from "./server.js";
-import { formatFeedbackBundle, setAnnotationResolved, withReviewWrite } from "./state.js";
+import { findProposal, formatFeedbackBundle, setAnnotationResolved, withReviewWrite } from "./state.js";
 import { verifyArticle } from "./verify.js";
 
 const HELP = `galley — Local-first editorial proof studio for writing technical articles with coding agents
@@ -34,7 +35,13 @@ Usage:
       Run pre-publish checks for HTML/MD articles or LaTeX projects (privacy leaks, assets, SVG/TeX diagnostics, claim ledger).
 
   galley feedback [dir|file.tex|file.pdf] [--all] [--state-dir .galley] [--out <file.md>]
-      Print open notes and draft edits. Include closed items with --all.
+      Print open notes, draft edits and proposal feedback. Include closed items with --all.
+
+  galley propose <dir|file.tex|file.pdf> <proposal.json|-> [--state-dir .galley]
+      Submit a proposal or revise a previousId with a summary and edits. Use - to read JSON from stdin.
+
+  galley apply <dir|file.tex> <id> [--state-dir .galley] [--engine <cmd>]
+      Apply one approved proposal to source and resolve its linked notes.
 
   galley resolve <dir|file.tex|file.pdf> <id> [--state-dir .galley]
   galley reopen <dir|file.tex|file.pdf> <id> [--state-dir .galley]
@@ -235,6 +242,28 @@ export async function runCli(argv: string[]): Promise<number> {
     articleDir, stateDir: getFlag(parsed, "--state-dir"), texEngine: getFlag(parsed, "--engine"),
     pdfFile: getFlag(parsed, "--pdf"), texFile: getFlag(parsed, "--tex"),
   }, parsed.cmd === "history" && parsed.positionals[0] === "save");
+
+  if (parsed.cmd === "propose") {
+    const [dir, input] = parsed.positionals;
+    if (!input || parsed.positionals.length !== 2) throw new Error("Usage: galley propose <dir|file.tex|file.pdf> <proposal.json|->");
+    const data = JSON.parse(readFileSync(input === "-" ? 0 : input, "utf8"));
+    const { rootDir, paths, entry } = project(dir);
+    const proposal = await withReviewWrite(paths, () => submitProposal(rootDir, paths, data, entry));
+    console.log(`Submitted proposal ${proposal.id} for ${proposal.file}`);
+    return 0;
+  }
+
+  if (parsed.cmd === "apply") {
+    const [target, id] = parsed.positionals;
+    if (!id || parsed.positionals.length !== 2) throw new Error("Usage: galley apply <dir|file.tex> <id>");
+    const review = project(target);
+    await withReviewWrite(review.paths, async () => {
+      const proposal = findProposal(review.paths, id);
+      await decideProposal(review, proposal, "apply", undefined);
+      console.log(`Applied approved proposal ${id} to ${proposal.file}`);
+    });
+    return 0;
+  }
 
   if (parsed.cmd === "feedback" || parsed.cmd === "resolve" || parsed.cmd === "reopen") {
     const { paths } = project(parsed.positionals[0]);

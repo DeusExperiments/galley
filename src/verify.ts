@@ -270,7 +270,7 @@ function extractMarkdownStructure(md: string): {
   return { headings, prose, extUrls };
 }
 
-function checkDuplicatesAndParity(html: string, markdown?: string): VerifyCheckResult {
+export function checkDuplicatesAndParity(html: string, markdown?: string): VerifyCheckResult {
   const errors: string[] = [];
   const warnings: string[] = [];
 

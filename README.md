@@ -42,6 +42,12 @@ node dist/cli.js verify ./my-article/dist
    - `galley bake` uses real DOM parsing (`linkedom`) to apply `.galley/draft.json` into `index.html`, refresh the sticky table of contents, regenerate synced `index.md`, copy static assets, and strip every trace of review UI.
    - `galley verify` checks for private paths, missing or empty assets, SVG bounds errors, duplicate sentences and malformed `claim_ledger.json` records. For HTML articles, it compares headings and external URLs and checks that `index.md` includes the paragraphs and disclosure summaries from `index.html`.
 
+## Review proposals
+
+Submit a revision with `galley propose` and inspect it with `galley feedback`. The [local review API](docs/agent-workflow.md#iterate-and-approve) lets clients preview, comment on and approve a version. Approval leaves the source intact. Use `galley apply` to write the approved version.
+
+---
+
 ## CLI Reference
 
 | Command | Description | Key Flags |
@@ -50,7 +56,9 @@ node dist/cli.js verify ./my-article/dist
 | `galley serve [dir or file]` | Starts local review. | `--port 8766`, `--host 127.0.0.1`, `--state-dir .galley`, `--adopt-review`, `--no-inject` |
 | `galley bake [dir or file.tex]` | Exports HTML with synced Markdown or a LaTeX project with queued edits | `--out dist`, `--state-dir .galley`, `--no-md`, `--compile`, `--engine <cmd>` |
 | `galley verify [dir]` | Runs privacy, asset, SVG geometry, duplicate-sentence, MD↔HTML parity, and claim-ledger checks | `--strict`, `--json`, `--forbid <marker>` |
-| `galley feedback [dir or file]` | Prints open annotations and draft edits. Add `--all` for closed notes. | `--all`, `--state-dir .galley`, `--out <file.md>` |
+| `galley feedback [dir or file]` | Prints open annotations, draft edits and proposal feedback. Add `--all` for closed notes and proposals. | `--all`, `--state-dir .galley`, `--out <file.md>` |
+| `galley propose <dir or file> <file.json or ->` | Submits a revision from a local JSON file or stdin for review | `--state-dir .galley` |
+| `galley apply <dir or file.tex> <id>` | Applies one approved version and resolves its linked notes | `--state-dir .galley`, `--engine <cmd>` |
 | `galley resolve <dir or file> <id>` | Marks one annotation resolved and keeps its text and location | `--state-dir .galley` |
 | `galley reopen <dir or file> <id>` | Returns a resolved annotation to open feedback | `--state-dir .galley` |
 
@@ -58,7 +66,7 @@ Existing annotations start open. The Notes drawer and `.galley/annotations.md` k
 
 The studio and CLI take turns writing each review, including when several commands run in parallel. If a long build keeps the review busy, retry the command after the build finishes.
 
-Galley checks the PDF contents so that changing a file timestamp leaves figure boxes in place. When the PDF changes, Galley looks for each open quote across all pages. For repeated quotes, all saved surrounding text must match even if only one occurrence remains. Galley uses SyncTeX to locate the current source line when available. **Jump** and **Copy Markdown** use the current locations. The original saved anchors stay intact so viewing a rebuild preserves the saved review.
+Galley checks the PDF contents so that changing a file timestamp leaves figure boxes in place. When the PDF changes, Galley looks for each open quote across all pages. For repeated quotes, all saved surrounding text must match even if only one occurrence remains. Galley uses SyncTeX to locate the current source line when available. **Jump** and **Copy Markdown** use the current locations. The original saved anchors stay intact so viewing a rebuild leaves linked proposals unchanged.
 
 If the text disappeared, a match is ambiguous, or a figure box needs repositioning, open **Notes** and choose **Reattach** on the note marked **Needs review**. Select the new text and right-click, or hold **Shift** and drag a new box. Check the note and choose **Save** to update its location. Press **Esc** to cancel.
 
@@ -66,11 +74,11 @@ If two tabs edit the same draft, Galley keeps the conflicting edits in the brows
 
 For API clients, `GET /api/draft` returns `{ draft, draftHash }`. Include that `draftHash` alongside the edited `draft` in a `PUT` (replace) or `POST` (merge) and keep the new hash from each successful response. On HTTP 409, fetch the latest draft and reconcile edits before retrying. A `POST` that only appends new TeX patches can omit the hash.
 
-For a blog, serve the directory containing the article’s `index.html`. Direct edits and annotations belong to this page. Other pages open without studio controls.
+For a blog, serve the directory containing the article’s `index.html`. Direct edits and annotations belong to this page. Other pages open without studio controls. To change another HTML file, submit a proposal with its relative path.
 
-For multiple documents in one directory, pass the same entry file to the studio and CLI, for example `galley feedback ./paper/supplement.tex`. A PDF and its adjacent same-name LaTeX source share a review. [See how Galley separates review files](docs/agent-workflow.md#choose-the-review-entry).
+For multiple documents in one directory, pass the same entry file to the studio and CLI, for example `galley feedback ./paper/supplement.tex`. A PDF and its adjacent same-name LaTeX source share a review. [See how Galley separates review files and checks approvals](docs/agent-workflow.md#choose-the-review-entry).
 
-If Galley reports an unassigned review, confirm which document owns the saved notes before running `galley serve <original-entry> --state-dir <review-dir> --adopt-review` once. A local `.galley` directory can move with the project.
+If Galley reports an unassigned review, confirm which document owns the saved notes before running `galley serve <original-entry> --state-dir <review-dir> --adopt-review` once. A local `.galley` directory can move with the project. Review approvals again after a move.
 
 History remains available in PDF review mode. To restore source files, open the matching LaTeX entry or HTML article. Galley saves your current work first. A LaTeX restore follows the chapter list recorded for the selected version. If that list is unavailable, review the diff and restore specific files with `galley history restore main.tex <revision> --file main.tex`.
 
@@ -82,7 +90,7 @@ For LaTeX, `galley bake ./paper/main.tex --compile` requires a local TeX engine 
 
 Verify the exported entry explicitly with `galley verify ./paper/dist/main.tex --strict`. This checks the right paper when the directory also contains a blog or another manuscript, and keeps private review files outside the publication checks.
 
-Use the same `--state-dir` as `galley serve`. A review can contain annotations or drafts. `feedback` exits with an error if there is no review data, a Markdown file has lost its JSON counterpart, or the saved data cannot be read. Check the path and repair any damaged file before retrying.
+Use the same `--state-dir` as `galley serve`. A review can contain annotations, drafts or proposals. `feedback` exits with an error if there is no review data, a Markdown file has lost its JSON counterpart, or the saved data cannot be read. Check the path and repair any damaged file before retrying.
 
 ---
 

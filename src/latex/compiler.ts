@@ -119,6 +119,7 @@ export async function compileLatex(opts: {
   rootDir: string;
   texEntry: string;
   engine?: string;
+  preview?: boolean;
   timeoutMs?: number;
 }): Promise<LatexCompileResult> {
   const rootDir = resolve(opts.rootDir);
@@ -144,6 +145,11 @@ export async function compileLatex(opts: {
 
   const started = Date.now();
   const args = buildEngineArgs(engine, opts.texEntry);
+  if (opts.preview) {
+    if (engine === "latexmk") args.unshift("-norc", "-pdflatex=pdflatex -no-shell-escape %O %S");
+    else if (engine === "tectonic") args.unshift("--untrusted");
+    else args.unshift("-no-shell-escape", "-recorder");
+  }
 
   const deadline = started + (opts.timeoutMs ?? 90_000);
   const runOnce = (): Promise<{ code: number; stdout: string; stderr: string }> =>
