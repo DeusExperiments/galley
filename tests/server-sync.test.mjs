@@ -1,11 +1,51 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { initArticle, startServer } from "../dist/index.js";
 
 describe("galley loopback server & lossless sync", () => {
+  it("rejects an old tab after the same port switches reviews", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "galley-port-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    initArticle({ targetDir: dir, title: "First article" });
+    const options = { articleDir: dir, port: 0, quiet: true, enableHistory: false };
+    const first = await startServer(options);
+    const project = async server => {
+      const html = await (await fetch(server.url)).text();
+      const id = html.match(/data-galley-project="([a-f0-9]{64})"/)?.[1];
+      assert.ok(id);
+      return id;
+    };
+    const old = await project(first).finally(() => first.close());
+    const second = await startServer({ ...options, port: first.port, stateDir: ".other" });
+    try {
+      const current = await project(second);
+      assert.notEqual(current, old);
+      const headers = { "X-Galley-Project": old, "Content-Type": "application/json" };
+      for (const [path, body] of [["annotations", { annotations: [] }], ["draft", { draft: {} }]]) {
+        const url = second.url + "api/" + path;
+        assert.equal((await fetch(url, { headers })).status, 409);
+        assert.equal((await fetch(url, { method: "PUT", headers, body: JSON.stringify(body) })).status, 409);
+        assert.equal(existsSync(join(dir, ".other", path + ".json")), false);
+      }
+      assert.equal((await fetch(second.url + "api/history", { headers })).status, 409);
+      assert.equal((await fetch(second.url + "api/annotations", { headers: { "X-Galley-Project": current } })).status, 200);
+    } finally {
+      await second.close();
+    }
+
+    const ids = new Set([old]);
+    for (const name of ["proof.pdf", "supplement.pdf"]) {
+      const pdfFile = join(dir, name);
+      writeFileSync(pdfFile, "%PDF-1.4");
+      const pdf = await startServer({ ...options, pdfFile });
+      ids.add(await project(pdf).finally(() => pdf.close()));
+    }
+    assert.equal(ids.size, 3, "each PDF and the article get distinct identities");
+  });
+
   it("injects studio assets on HTML, serves /__galley/*, enforces CORS, and syncs JSON+MD atomically", async () => {
     const dir = mkdtempSync(join(tmpdir(), "galley-srv-"));
     try {

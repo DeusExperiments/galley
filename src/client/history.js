@@ -99,13 +99,9 @@
     return backdrop;
   }
 
-  async function apiJson(url, opts) {
-    const res = await fetch(url, opts);
-    if (!res.ok) throw new Error(await res.text());
-    return res.json();
-  }
-
   function mount() {
+    const project = document.querySelector("script[data-galley-project]")?.dataset.galleyProject;
+    if (!project) return;
     const backdrop = buildBackdrop();
     const listEl = backdrop.querySelector("#gh-list");
     const diffEl = backdrop.querySelector("#gh-diff-body");
@@ -121,6 +117,20 @@
     const saveForm = backdrop.querySelector("#gh-save-form");
     const labelInput = backdrop.querySelector("#gh-label-input");
 
+    async function historyRequest(url, body) {
+      try {
+        const res = await fetch(url, {
+          method: body ? "POST" : "GET",
+          headers: { "Content-Type": "application/json", "X-Galley-Project": project },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        return url.endsWith("?format=md") ? await res.text() : await res.json();
+      } catch (err) {
+        metaEl.textContent = err.message;
+      }
+    }
+
     function setTriggersCount(count) {
       const text = `History (${count})`;
       document.querySelectorAll(".galley-hist-btn, .galley-hist-fab").forEach((el) => {
@@ -129,7 +139,8 @@
     }
 
     async function refreshList(keepSelected) {
-      const data = await apiJson(`/api/history${namedOnly ? "?named=1" : ""}`);
+      const data = await historyRequest(`/api/history${namedOnly ? "?named=1" : ""}`);
+      if (!data) return;
       revisions = data.revisions || [];
       headId = data.headId || null;
       setTriggersCount(data.totalCount ?? revisions.length);
@@ -190,11 +201,7 @@
           ev.stopPropagation();
           const next = window.prompt("Name this version:", rev.label || "");
           if (next === null) return;
-          await apiJson(`/api/history/${encodeURIComponent(rev.id)}/label`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ label: next }),
-          });
+          if (!await historyRequest(`/api/history/${encodeURIComponent(rev.id)}/label`, { label: next })) return;
           await refreshList(true);
         });
         listEl.appendChild(item);
@@ -210,7 +217,8 @@
       const rev = revisions.find((r) => r.id === revId);
       if (!rev) return;
       metaEl.textContent = `${rev.id} · ${formatTime(rev.timestamp)} · +${rev.summary.wordsAdded} / -${rev.summary.wordsRemoved} words`;
-      const data = await apiJson(`/api/history/${encodeURIComponent(revId)}/diff`);
+      const data = await historyRequest(`/api/history/${encodeURIComponent(revId)}/diff`);
+      if (!data) return;
       lastDiff = data;
       renderDiff(data);
     }
@@ -257,11 +265,7 @@
         `;
         head.querySelector(".galley-hist-file-path").textContent = `${f.path} (${f.status})`;
         head.querySelector(".gh-restore-file").addEventListener("click", async () => {
-          await apiJson(`/api/history/${encodeURIComponent(data.toId)}/restore`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ files: [f.path], includeAnnotations }),
-          });
+          if (!await historyRequest(`/api/history/${encodeURIComponent(data.toId)}/restore`, { files: [f.path], includeAnnotations })) return;
           window.location.reload();
         });
 
@@ -335,19 +339,15 @@
     saveForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const label = labelInput.value.trim();
-      await apiJson("/api/history/snapshot", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ label: label || undefined }),
-      });
+      if (!await historyRequest("/api/history/snapshot", { label: label || undefined })) return;
       labelInput.value = "";
       await refreshList(false);
     });
 
     copyMdBtn.addEventListener("click", async () => {
       if (!selectedId) return;
-      const res = await fetch(`/api/history/${encodeURIComponent(selectedId)}/diff?format=md`);
-      const md = await res.text();
+      const md = await historyRequest(`/api/history/${encodeURIComponent(selectedId)}/diff?format=md`);
+      if (!md) return;
       if (navigator.clipboard) await navigator.clipboard.writeText(md);
       copyMdBtn.textContent = "Copied!";
       setTimeout(() => {
@@ -357,11 +357,7 @@
 
     restoreBtn.addEventListener("click", async () => {
       if (!selectedId) return;
-      await apiJson(`/api/history/${encodeURIComponent(selectedId)}/restore`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ includeAnnotations }),
-      });
+      if (!await historyRequest(`/api/history/${encodeURIComponent(selectedId)}/restore`, { includeAnnotations })) return;
       window.location.reload();
     });
 
@@ -382,9 +378,9 @@
       document.body.appendChild(fab);
     }
 
-    apiJson("/api/history")
-      .then((d) => setTriggersCount(d.totalCount ?? (d.revisions || []).length))
-      .catch(() => {});
+    historyRequest("/api/history").then((d) => {
+      if (d) setTriggersCount(d.totalCount ?? (d.revisions || []).length);
+    });
   }
 
   if (document.readyState === "loading") {
