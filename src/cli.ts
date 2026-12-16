@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { bakeArticle } from "./bake.js";
 import {
   captureRevision,
@@ -159,10 +159,15 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.cmd === "bake") {
     const dir = parsed.positionals[0] ?? ".";
     const texFlag = getFlag(parsed, "--tex");
-    const detectedLatex = texFlag ? { rootDir: resolve(dir), texEntry: texFlag } : detectLatexEntry(dir);
+    const detectedLatex = texFlag ? detectLatexEntry(resolve(dir, texFlag)) : detectLatexEntry(dir);
+    const onExcluded = (path: string) => {
+      console.warn(`Skipped possible Galley review file ${JSON.stringify(relative(detectedLatex?.rootDir ?? dir, path))}`);
+    };
+    if (texFlag && !detectedLatex) throw new Error("Choose an existing LaTeX entry file.");
     if (detectedLatex) {
       const out = getFlag(parsed, "--out") ?? resolve(detectedLatex.rootDir, "dist");
       const res = await bakeLatex({
+        onExcluded,
         sourceDir: detectedLatex.rootDir,
         texEntry: detectedLatex.texEntry,
         outDir: out,
@@ -176,6 +181,7 @@ export async function runCli(argv: string[]): Promise<number> {
     }
     const out = getFlag(parsed, "--out") ?? resolve(dir, "dist");
     const res = bakeArticle({
+      onExcluded,
       articleDir: dir,
       outDir: out,
       stateDir: getFlag(parsed, "--state-dir") ?? ".galley",
@@ -191,7 +197,8 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.cmd === "verify") {
     const dir = parsed.positionals[0] ?? ".";
     const texFlag = getFlag(parsed, "--tex");
-    const detectedLatex = texFlag ? { rootDir: resolve(dir), texEntry: texFlag } : detectLatexEntry(dir);
+    const detectedLatex = texFlag ? detectLatexEntry(resolve(dir, texFlag)) : detectLatexEntry(dir);
+    if (texFlag && !detectedLatex) throw new Error("Choose an existing LaTeX entry file.");
     const report = detectedLatex
       ? verifyLatex({
           projectDir: detectedLatex.rootDir,

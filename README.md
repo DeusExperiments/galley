@@ -50,11 +50,19 @@ node dist/cli.js verify ./my-article/dist
 | :--- | :--- | :--- |
 | `galley init <dir>` | Scaffolds a starter editorial article (`index.html`, `index.md`, `editorial.css`, `reader.js`, SVG figure, `claim_ledger.json`) | `--title "..."`, `--force` |
 | `galley serve [dir]` | Starts the loopback-only (`127.0.0.1`) review server with live auto-injection and `/api/annotations` + `/api/draft` sync | `--port 8766`, `--host 127.0.0.1`, `--state-dir .galley`, `--no-inject` |
-| `galley bake [dir]` | Applies `.galley/draft.json` into clean, zero-chrome static HTML + synced `index.md` | `--out dist`, `--state-dir .galley`, `--no-md` |
+| `galley bake [dir or file.tex]` | Exports HTML with synced Markdown or a LaTeX project with queued edits | `--out dist`, `--state-dir .galley`, `--no-md`, `--compile`, `--engine <cmd>` |
 | `galley verify [dir]` | Runs privacy, asset, SVG geometry, duplicate-sentence, MD↔HTML parity, and claim-ledger checks | `--strict`, `--json`, `--forbid <marker>` |
 | `galley feedback [dir]` | Prints or exports a combined agent-ready Markdown feedback bundle | `--state-dir .galley`, `--out <file.md>` |
 
 ---
+
+## Clean exports
+
+Use a fresh `--out` directory such as `./dist`. Galley refuses to overwrite the source directory, its parents or linked output files. If an older export contains a removed chapter or asset, choose a new output directory. Both `bake` and `verify` reject output containing private agent instructions, review directories or recognizable Galley feedback and history exports. Keep personal notes and other private files outside the article folder. Galley copies ordinary site assets into the export.
+
+For LaTeX, `galley bake ./paper/main.tex --compile` requires a local TeX engine to produce a fresh PDF. When applying queued source edits without `--compile`, Galley omits the old entry PDF and keeps PDF figures. Use a fresh output directory if a previous export already contains the entry PDF.
+
+Verify the exported entry explicitly with `galley verify ./paper/dist/main.tex --strict`. This checks the right paper when the directory also contains a blog or another manuscript, and keeps private review files outside the publication checks.
 
 ## Architecture & Security
 

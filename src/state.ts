@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import type {
   AddedSection,
   Annotation,
@@ -28,6 +28,152 @@ export function resolveStatePaths(articleDir: string, stateDirName = ".galley"):
     draftJson: join(stateDir, "draft.json"),
     draftMd: join(stateDir, "draft.md"),
   };
+}
+
+const PRIVATE_INSTRUCTIONS = ["AGENTS.md", "CLAUDE.md"];
+
+// Feedback files can have arbitrary names outside the state directory.
+function isReviewArtifact(path: string): boolean {
+  const fd = openSync(path, "r");
+  try {
+    const prefix = Buffer.alloc(128);
+    const size = readSync(fd, prefix, 0, prefix.length, 0);
+    const start = prefix.toString("utf8", 0, size).trimStart();
+    if (/^# Galley (?:Feedback Bundle|Review Annotations|Free-Form Draft Edits)(?:\r?\n|$)/.test(start) ||
+        start.startsWith("# Galley Version Diff (")) return true;
+    if (start.startsWith("### Annotations on ")) return /^- \*\*(?:¶\d+|Note)\*\* /m.test(readFileSync(fd, "utf8"));
+    if (!start.startsWith("{") && !start.startsWith("[")) return false;
+    const data: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    // Public quote collections can also contain id, quote and note.
+    if (Array.isArray(data) && data.every(item => typeof item?.id === "string")) {
+      return /(?:^|[/\\])(?:galley-)?annotations(?: \(\d+\))?\.json$/i.test(path) ||
+        data.some(a => ("note" in a || "replacement" in a) &&
+          (a.id.startsWith("ann-") || "targetKind" in a || "paraNum" in a || Array.isArray(a.region) || Array.isArray(a.rects)));
+    }
+    if (!isRecord(data)) return false;
+    return (typeof data.toId === "string" && /^rev_\d+$/.test(data.toId) && "fromId" in data && Array.isArray(data.files)) ||
+      (typeof data.headId === "string" && /^rev_\d+$/.test(data.headId) && Array.isArray(data.revisions)) ||
+      (("snapshotParagraphs" in data || "texPatches" in data) && isDraftInput(data));
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const SKIP_BUILD_EXTS = new Set([
+  ".aux",
+  ".log",
+  ".out",
+  ".toc",
+  ".lof",
+  ".lot",
+  ".fls",
+  ".fdb_latexmk",
+  ".synctex",
+  ".gz",
+  ".nav",
+  ".snm",
+  ".vrb",
+]);
+
+export function* projectFiles(dir: string, skip: Set<string>, opts: { latex?: boolean; onExcluded?: (path: string) => void }): Generator<string> {
+  for (const name of readdirSync(dir).sort()) {
+    if (name.startsWith(".") || name === "node_modules" || PRIVATE_INSTRUCTIONS.includes(name) || skip.has(name)) continue;
+    const path = join(dir, name);
+    if (skip.has(path)) continue;
+    const st = lstatSync(path);
+    if (st.isDirectory()) {
+      yield* projectFiles(path, skip, opts);
+    } else if (st.isFile() && !(opts.latex && SKIP_BUILD_EXTS.has(extname(name).toLowerCase()))) {
+      if (isReviewArtifact(path)) opts.onExcluded?.(path);
+      else yield path;
+    }
+  }
+}
+
+export function findPrivateReview(dir: string, outputFiles?: Set<string>): string | undefined {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.name === ".galley" || PRIVATE_INSTRUCTIONS.includes(entry.name)) return path;
+    if (entry.isDirectory()) {
+      const found = findPrivateReview(path, outputFiles);
+      if (found) return found;
+    } else if (outputFiles && (!entry.isFile() || lstatSync(path).nlink > 1)) {
+      throw new Error(`Output contains a linked or special file at ${path}. Use a fresh --out directory.`);
+    } else if (entry.isFile() && isReviewArtifact(path)) return path;
+    else outputFiles?.add(path);
+  }
+}
+
+// Resolve existing parents even when the new export directory does not exist yet.
+function physicalPath(path: string) {
+  let parent = path;
+  while (parent !== dirname(parent) && !existsSync(parent)) parent = dirname(parent);
+  return join(realpathSync(parent), relative(parent, path));
+}
+
+export function resolveBakeState(sourceDir: string, outDir: string, stateDirName?: string) {
+  const paths = resolveStatePaths(sourceDir, stateDirName);
+  const root = realpathSync(sourceDir);
+  const output = physicalPath(outDir);
+  const state = physicalPath(paths.stateDir);
+  const nested = output.startsWith(join(root, sep)) || outDir.startsWith(join(sourceDir, sep));
+  if (output === root || root.startsWith(join(output, sep)) || lstatSync(outDir, { throwIfNoEntry: false })?.isSymbolicLink() ||
+      (nested && relative(root, output) !== relative(sourceDir, outDir))) {
+    throw new Error("Output overlaps the source or uses a linked directory. Use a fresh --out directory.");
+  }
+  // Skipping the review directory on copy cannot remove a private copy from an older export.
+  const outputFiles = new Set<string>();
+  if (state === root || state === output || output.startsWith(join(state, sep)) || (state.startsWith(join(output, sep)) && existsSync(state)) ||
+      findPrivateReview(outDir, outputFiles) ||
+      (state.startsWith(join(root, sep)) && existsSync(join(outDir, relative(root, state))))) {
+    throw new Error("Output overlaps or contains Galley review data. Use a separate --state-dir and a fresh --out directory.");
+  }
+  const raw = readBakeDraft(paths);
+  if (!isDraftInput(raw)) throw new Error(`Invalid draft in ${paths.draftJson}`);
+  return { stateDir: resolve(paths.stateDir), draft: normalizeDraft(raw), outputFiles };
+}
+
+function readBakeDraft({ draftJson, draftMd }: StatePaths): unknown {
+  try {
+    return JSON.parse(readFileSync(draftJson, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(draftMd)) return {};
+    if (error instanceof SyntaxError) throw new Error(`Invalid JSON in ${draftJson}`);
+    throw error;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isDraftInput(data: unknown): data is Partial<DraftState> {
+  if (!isRecord(data)) return false;
+  const keys = Object.keys(data);
+  const fields = emptyDraft();
+  if (keys.length && !keys.some((key) => Object.hasOwn(fields, key) || key === "texPatches")) return false;
+  if (data.version !== undefined && typeof data.version !== "number") return false;
+  if (data.updatedAt !== undefined && typeof data.updatedAt !== "number") return false;
+  if (data.meta !== undefined && !isRecord(data.meta)) return false;
+  if (data.snapshotParagraphs !== undefined && !Array.isArray(data.snapshotParagraphs)) return false;
+  for (const key of ["headings", "blocks"]) {
+    const value = data[key];
+    if (value !== undefined && (!isRecord(value) || !Object.values(value).every(isRecord))) return false;
+  }
+  for (const key of ["sections", "inserts"]) {
+    const value = data[key];
+    if (value !== undefined && (!Array.isArray(value) || !value.every((item) => typeof item?.id === "string"))) return false;
+  }
+  const patches = data.texPatches;
+  return patches === undefined || (Array.isArray(patches) && patches.every((p) =>
+    typeof p?.id === "string" && typeof p.file === "string" &&
+    Number.isInteger(p.startLine) && Number.isInteger(p.endLine) &&
+    typeof p.original === "string" && typeof p.replacement === "string"
+  ));
 }
 
 export function emptyDraft(): DraftState {
