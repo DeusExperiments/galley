@@ -14,6 +14,7 @@ import {
   listRevisions,
   readRevisionFile,
   restoreRevision,
+  restorableFiles,
 } from "./history.js";
 import {
   applyTexWindowEdit,
@@ -25,6 +26,8 @@ import {
   findSyncTexForPdf,
   forwardSearch,
   inverseSearch,
+  latestRecording,
+  localTexInputs,
   parseSyncTexFile,
   type SyncTexDocument,
 } from "./latex/synctex.js";
@@ -101,7 +104,7 @@ function getPdfJsRoot(): string | null {
   }
 }
 
-function resolveServeTarget(opts: ServeOptions): {
+export function resolveServeTarget(opts: ServeOptions): {
   mode: "html" | "pdf" | "latex";
   rootDir: string;
   pdfPath: string | null;
@@ -279,6 +282,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const isPdfLike = serverMode === "pdf" || serverMode === "latex";
   const texEntry = resolvedTarget.texEntry;
   let activePdfPath = resolvedTarget.pdfPath;
+  const entry = texEntry ?? basename(activePdfPath ?? "index.html");
   const host = opts.host ?? "127.0.0.1";
   const port = opts.port ?? 8766;
   const injectStudio = opts.injectStudio ?? true;
@@ -293,6 +297,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const sseClients = new Set<ServerResponse>();
   let compileInFlight: Promise<Awaited<ReturnType<typeof compileLatex>>> | null = null;
 
+  let buildError: string | undefined;
   const broadcastLatexCompiled = (res: Awaited<ReturnType<typeof compileLatex>>) => {
     const payload = `event: compiled\ndata: ${JSON.stringify({
       ok: res.ok,
@@ -311,7 +316,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
   };
 
-  const triggerLatexCompile = async () => {
+  const triggerLatexCompile = async (restoring = false) => {
     if (serverMode !== "latex" || !texEntry) {
       throw new Error("Not in LaTeX mode");
     }
@@ -320,6 +325,12 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       suppressWatchUntil = Date.now() + 1800;
       const res = await compileLatex({ rootDir, texEntry, engine: opts.texEngine });
       if (res.pdfPath) activePdfPath = res.pdfPath;
+      if (restoring && res.engine === "none") {
+        res.ok = false;
+        res.errorSummary = "No TeX engine installed.";
+      }
+      if (!res.ok && restoring) res.errorSummary = "Source restored. PDF rebuild failed. " + res.errorSummary;
+      buildError = res.ok ? undefined : res.errorSummary || "LaTeX build failed";
       broadcastLatexCompiled(res);
       return res;
     })();
@@ -353,7 +364,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   };
 
   let writeQueue: Promise<void> = Promise.resolve();
-  const enqueueWrite = <T>(fn: () => T): Promise<T> => {
+  const enqueueWrite = <T>(fn: () => T | Promise<T>): Promise<T> => {
     const next = writeQueue.then(fn, fn);
     writeQueue = next.then(
       () => undefined,
@@ -376,7 +387,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       if (closed) return;
       void enqueueWrite(() =>
         captureRevision({
-          rootDir,
+          rootDir, entry,
           stateDir: statePaths.stateDir,
           author: "human",
           trigger: "autosave",
@@ -387,19 +398,24 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   };
 
   if (serverMode === "latex" && texEntry) {
-    const texPath = join(rootDir, texEntry);
-    const needsBuild =
-      !activePdfPath ||
-      !existsSync(activePdfPath) ||
-      (existsSync(texPath) && statSync(texPath).mtimeMs > statSync(activePdfPath).mtimeMs);
-    if (needsBuild) {
-      await triggerLatexCompile();
+    const built = activePdfPath && statSync(activePdfPath, { throwIfNoEntry: false })?.mtimeMs;
+    let needsBuild = true;
+    if (built && latestRecording(join(rootDir, texEntry.slice(0, -4)), true)) {
+      try {
+        needsBuild = localTexInputs(rootDir, texEntry).some(file => {
+          const source = statSync(join(rootDir, file), { throwIfNoEntry: false });
+          return !source || source.mtimeMs > built;
+        });
+      } catch {
+        // A damaged recorder needs a fresh build.
+      }
     }
+    if (needsBuild) await enqueueWrite(() => triggerLatexCompile());
   }
 
   if (enableHistory) {
     captureRevision({
-      rootDir,
+      rootDir, entry,
       stateDir: statePaths.stateDir,
       author: "system",
       trigger: "initial",
@@ -426,7 +442,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
               await triggerLatexCompile();
             }
             captureRevision({
-              rootDir,
+              rootDir, entry,
               stateDir: statePaths.stateDir,
               author: "agent",
               trigger: "external-edit",
@@ -442,7 +458,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
   }
 
-  const server = createServer(async (req, res) => {
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     const method = (req.method ?? "GET").toUpperCase();
     const rawUrl = req.url ?? "/";
     const cleanPath = decodeURIComponent(rawUrl.split("?", 1)[0] || "/");
@@ -488,6 +504,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         mode: serverMode,
         title: texEntry ?? (activePdfPath ? basename(activePdfPath) : "PDF Proof"),
         pdfName: activePdfPath ? basename(activePdfPath) : null,
+        buildError,
         hasSyncTex: Boolean(stDoc),
         texEntry,
       });
@@ -544,7 +561,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
 
     if (serverMode === "latex" && cleanPath === "/api/latex/compile" && method === "POST") {
-      const result = await triggerLatexCompile();
+      const result = await enqueueWrite(() => triggerLatexCompile());
       sendJson(req, res, 200, result);
       return;
     }
@@ -589,7 +606,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
             const compiled = await triggerLatexCompile();
             if (enableHistory) {
               captureRevision({
-                rootDir,
+                rootDir, entry,
                 stateDir: statePaths.stateDir,
                 author: "human",
                 trigger: "autosave",
@@ -686,7 +703,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       const filtered = namedOnly
         ? { headId: all.headId, revisions: all.revisions.filter((r) => Boolean(r.label) || r.trigger === "named") }
         : all;
-      sendJson(req, res, 200, { ...filtered, totalCount: all.revisions.length });
+      sendJson(req, res, 200, { ...filtered, totalCount: all.revisions.length, canRestore: serverMode !== "pdf" });
       return;
     }
 
@@ -701,7 +718,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       const author = bodyObj.author === "agent" || bodyObj.author === "system" ? bodyObj.author : "human";
       const result = await enqueueWrite(() =>
         captureRevision({
-          rootDir,
+          rootDir, entry,
           stateDir: statePaths.stateDir,
           author,
           trigger: label ? "named" : "autosave",
@@ -740,7 +757,10 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
             const targetRev = getRevision(statePaths.stateDir, revId);
             if (!targetRev) throw new Error("Revision not found");
             const fromId = against === undefined ? targetRev.parentId : against;
-            return diffRevisions(statePaths.stateDir, fromId, revId);
+            return {
+              ...diffRevisions(statePaths.stateDir, fromId, revId),
+              restoreFiles: restorableFiles(rootDir, entry, targetRev),
+            };
           });
           if (qs.get("format") === "md") {
             sendText(res, 200, formatDiffMarkdown(diff));
@@ -787,33 +807,42 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       }
 
       if (action === "restore" && method === "POST") {
+        if (serverMode === "pdf") {
+          sendText(res, 403, "PDF reviews are read-only. Open the source to restore a version.");
+          return;
+        }
         const parsed = await readJsonBody(req);
         if (!parsed.ok) {
           sendText(res, parsed.code, parsed.error);
           return;
         }
-        const bodyObj = (parsed.data && typeof parsed.data === "object" ? parsed.data : {}) as Record<string, unknown>;
-        const includeAnnotations = Boolean(bodyObj.includeAnnotations);
-        const files = Array.isArray(bodyObj.files) ? bodyObj.files.map(String) : undefined;
+        if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
+          sendText(res, 400, "Expected restore options.");
+          return;
+        }
+        const { files, includeAnnotations } = parsed.data as Record<string, unknown>;
+        if (files !== undefined && (!Array.isArray(files) || !files.every(file => typeof file === "string"))) {
+          sendText(res, 400, "Expected a list of files.");
+          return;
+        }
         try {
           const result = await enqueueWrite(async () => {
-            suppressWatchUntil = Date.now() + 2000;
             const restored = restoreRevision({
               rootDir,
               stateDir: statePaths.stateDir,
+              entry,
               revId,
-              includeAnnotations,
+              includeAnnotations: includeAnnotations === true,
               files,
               pdfPath: activePdfPath ?? undefined,
             });
-            if (serverMode === "latex" && texEntry) {
-              await triggerLatexCompile();
-            }
-            return restored;
+            suppressWatchUntil = Date.now() + 2000;
+            const compiled = serverMode === "latex" && texEntry ? await triggerLatexCompile(true) : undefined;
+            return { ...restored, compiled };
           });
-          sendJson(req, res, 200, { ok: true, ...result });
+          sendJson(req, res, 200, { ok: result.compiled?.ok ?? true, restored: true, ...result });
         } catch (err) {
-          sendText(res, 404, (err as Error).message);
+          sendText(res, err instanceof RangeError ? 400 : 404, (err as Error).message);
         }
         return;
       }
@@ -945,6 +974,13 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     } else {
       res.end(body);
     }
+  };
+
+  const server = createServer((req, res) => {
+    handleRequest(req, res).catch((error) => {
+      if (res.headersSent) res.destroy();
+      else sendJson(req, res, 500, { error: error.message });
+    });
   });
 
   await new Promise<void>((resolveReady, rejectReady) => {

@@ -131,6 +131,15 @@
       }
     }
 
+    async function restore(id, files) {
+      const data = await historyRequest(`/api/history/${encodeURIComponent(id)}/restore`, {
+        files, includeAnnotations: includeAnnotations || files?.includes(".galley/annotations.json"),
+      });
+      if (!data) return;
+      window.dispatchEvent(new CustomEvent("galley-restore", { detail: data.restoredFiles }));
+      window.location.reload();
+    }
+
     function setTriggersCount(count) {
       const text = `History (${count})`;
       document.querySelectorAll(".galley-hist-btn, .galley-hist-fab").forEach((el) => {
@@ -141,6 +150,10 @@
     async function refreshList(keepSelected) {
       const data = await historyRequest(`/api/history${namedOnly ? "?named=1" : ""}`);
       if (!data) return;
+      if (!data.canRestore) {
+        restoreBtn.remove();
+        incAnnToggle.closest("label").remove();
+      }
       revisions = data.revisions || [];
       headId = data.headId || null;
       setTriggersCount(data.totalCount ?? revisions.length);
@@ -260,14 +273,12 @@
           <span class="galley-hist-file-stats">
             <span class="galley-hist-add">+${f.wordsAdded}</span>
             <span class="galley-hist-del">-${f.wordsRemoved}</span>
-            <button type="button" class="galley-hist-action-btn gh-restore-file">Restore file</button>
+            ${data.restoreFiles.includes(f.path) && f.status !== "removed"
+              ? '<button type="button" class="galley-hist-action-btn gh-restore-file">Restore file</button>' : ""}
           </span>
         `;
         head.querySelector(".galley-hist-file-path").textContent = `${f.path} (${f.status})`;
-        head.querySelector(".gh-restore-file").addEventListener("click", async () => {
-          if (!await historyRequest(`/api/history/${encodeURIComponent(data.toId)}/restore`, { files: [f.path], includeAnnotations })) return;
-          window.location.reload();
-        });
+        head.querySelector(".gh-restore-file")?.addEventListener("click", () => restore(data.toId, [f.path]));
 
         const body = document.createElement("div");
         body.className = `galley-hist-diff-body${showRawHtml || isCode ? " mono" : ""}`;
@@ -355,11 +366,7 @@
       }, 1400);
     });
 
-    restoreBtn.addEventListener("click", async () => {
-      if (!selectedId) return;
-      if (!await historyRequest(`/api/history/${encodeURIComponent(selectedId)}/restore`, { includeAnnotations })) return;
-      window.location.reload();
-    });
+    restoreBtn.addEventListener("click", () => selectedId && restore(selectedId));
 
     const headerMeta = document.querySelector(".header-meta");
     if (headerMeta) {

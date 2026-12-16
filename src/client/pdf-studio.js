@@ -1137,6 +1137,12 @@ document.addEventListener("keydown", (ev) => {
 
 (async () => {
   if (!await loadState()) return;
-  await renderPdf();
   connectLatexEvents();
+  if (docInfo.buildError) {
+    buildBanner.hidden = false;
+    buildBanner.textContent = docInfo.buildError;
+    pagesHost.textContent = "Fix the LaTeX source and rebuild to view the PDF.";
+  } else {
+    await renderPdf();
+  }
 })();
