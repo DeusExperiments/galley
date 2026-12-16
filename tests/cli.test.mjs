@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { resolveStatePaths, saveAnnotations } from "../dist/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(HERE, "..", "dist", "cli.js");
@@ -43,5 +44,24 @@ describe("galley CLI end-to-end", () => {
     } finally {
       rmSync(work, { recursive: true, force: true });
     }
+  });
+  it("skips old HTML builds and refuses to reuse an output containing review files", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "galley-export-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, "index.html"), "<main><p>New article</p></main>");
+    mkdirSync(join(dir, "dist"));
+    writeFileSync(join(dir, "dist/index.html"), '<img src="obsolete.png">');
+    mkdirSync(join(dir, "assets/dist"), { recursive: true });
+    writeFileSync(join(dir, "assets/dist/theme.css"), "main{}");
+    const out = join(dir, "public");
+    const bake = () => runCli(["bake", dir, "--out", out, "--state-dir", "reviews"]);
+    bake();
+    assert.equal(existsSync(join(out, "dist")), false);
+    assert.ok(existsSync(join(out, "assets/dist/theme.css")));
+    runCli(["verify", out, "--strict"]);
+    const stale = resolveStatePaths(out, "reviews");
+    saveAnnotations(stale, [{ id: "one", note: "Private" }]);
+    assert.throws(bake, /fresh --out/);
+    assert.match(readFileSync(stale.annotationsJson, "utf8"), /Private/);
   });
 });

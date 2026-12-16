@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
-import type { ClaimLedger, VerifyCheckResult, VerifyReport } from "../types.js";
+import type { VerifyCheckResult, VerifyReport } from "../types.js";
+import { checkClaimLedger, checkNoPrivateLeaks } from "../verify.js";
 import { detectLatexEntry, parseLatexLog } from "./compiler.js";
 
 export interface VerifyLatexOptions {
@@ -10,7 +11,6 @@ export interface VerifyLatexOptions {
   strict?: boolean;
 }
 
-const DEFAULT_PRIVATE_MARKERS = [".galley/", ".local/", "/Users/", "/home/", "C:\\Users\\"];
 const TEXT_EXTS = new Set([".tex", ".bib", ".cls", ".sty", ".md", ".json", ".txt", ".cfg"]);
 const GRAPHICS_EXTS = ["", ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".svg"];
 
@@ -30,31 +30,6 @@ function stripTexComments(tex: string): string {
     .split(/\r?\n/)
     .map((line) => line.replace(/(^|[^\\])%.*/, "$1"))
     .join("\n");
-}
-
-function checkPrivacy(rootDir: string, extraMarkers: string[]): VerifyCheckResult {
-  const markers = [...DEFAULT_PRIVATE_MARKERS, ...extraMarkers];
-  const errors: string[] = [];
-  let checked = 0;
-
-  for (const file of walkProject(rootDir)) {
-    if (!TEXT_EXTS.has(extname(file).toLowerCase())) continue;
-    checked += 1;
-    const lower = readFileSync(file, "utf8").toLowerCase();
-    for (const m of markers) {
-      if (lower.includes(m.toLowerCase())) {
-        errors.push(`Forbidden marker ${JSON.stringify(m)} found in ${relative(rootDir, file)}`);
-      }
-    }
-  }
-
-  return {
-    name: "privacy-leaks",
-    ok: errors.length === 0,
-    details: `Scanned ${checked} LaTeX/text files against ${markers.length} forbidden markers.`,
-    errors,
-    warnings: [],
-  };
 }
 
 function resolveGraphicsCandidate(rootDir: string, texFileDir: string, ref: string): string | null {
@@ -151,42 +126,6 @@ function checkLatexDiagnostics(rootDir: string, texEntry: string | null, strict:
   };
 }
 
-function checkClaimLedgerIfPresent(rootDir: string): VerifyCheckResult {
-  const candidates = [join(rootDir, "data", "claim_ledger.json"), join(rootDir, "claim_ledger.json")];
-  const ledgerPath = candidates.find((p) => existsSync(p));
-  if (!ledgerPath) {
-    return {
-      name: "claim-ledger",
-      ok: true,
-      details: "No claim_ledger.json present (optional for LaTeX projects).",
-      errors: [],
-      warnings: [],
-    };
-  }
-  const errors: string[] = [];
-  try {
-    const parsed = JSON.parse(readFileSync(ledgerPath, "utf8")) as Partial<ClaimLedger>;
-    if (!Array.isArray(parsed.claims)) {
-      errors.push("claim_ledger.json missing claims array");
-    } else {
-      for (const c of parsed.claims) {
-        if (!c?.id || !c.claim || !c.source) {
-          errors.push(`Incomplete claim entry in ${relative(rootDir, ledgerPath)}`);
-        }
-      }
-    }
-  } catch (err) {
-    errors.push(`Invalid JSON in ${relative(rootDir, ledgerPath)}: ${(err as Error).message}`);
-  }
-  return {
-    name: "claim-ledger",
-    ok: errors.length === 0,
-    details: `Validated ${relative(rootDir, ledgerPath)}.`,
-    errors,
-    warnings: [],
-  };
-}
-
 export function verifyLatex(opts: VerifyLatexOptions): VerifyReport {
   const detected = opts.texEntry
     ? { rootDir: resolve(opts.projectDir), texEntry: opts.texEntry }
@@ -196,10 +135,10 @@ export function verifyLatex(opts: VerifyLatexOptions): VerifyReport {
   const strict = Boolean(opts.strict);
 
   const checks: VerifyCheckResult[] = [
-    checkPrivacy(rootDir, opts.forbidMarkers ?? []),
+    checkNoPrivateLeaks(rootDir, walkProject(rootDir), opts.forbidMarkers ?? [], TEXT_EXTS),
     checkLatexAssets(rootDir),
     checkLatexDiagnostics(rootDir, texEntry, strict),
-    checkClaimLedgerIfPresent(rootDir),
+    checkClaimLedger(rootDir),
   ];
 
   const ok = checks.every((c) => c.ok);
