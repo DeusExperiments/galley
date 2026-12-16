@@ -169,6 +169,11 @@ html, body {
   height: calc(100vh - 54px);
 }
 
+.pdf-preview .pdf-workspace { grid-template-columns: 1fr; }
+.pdf-preview .pdf-outline-rail,
+.pdf-preview .pdf-controls > :nth-child(n+8),
+.pdf-preview .pdf-mode-pill { display: none; }
+
 .pdf-outline-rail {
   border-right: 1px solid var(--rule);
   background: var(--bg);

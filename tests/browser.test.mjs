@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import {
-  bakeArticle, captureRevision, emptyDraft, loadAnnotations, loadDraft, resolveStatePaths,
+  bakeArticle, captureRevision, detectTexEngine, emptyDraft, loadAnnotations, loadDraft, resolveStatePaths,
   restoreRevision, saveAnnotations, saveDraft, startServer, verifyArticle,
 } from "../dist/index.js";
 
@@ -17,10 +19,12 @@ describe("Galley browser review", { skip: !executablePath && "Set CHROME_BIN to 
   before(async () => { browser = await chromium.launch({ executablePath, chromiumSandbox: true }); });
   after(async () => { await browser?.close(); });
 
-  async function review(t) {
+  async function review(t, file = "index.html") {
     const dir = mkdtempSync(join(tmpdir(), "galley-browser-"));
-    const source = join(dir, "index.html");
-    writeFileSync(source, '<html><body><div class="header-meta"></div><main><p>Alpha</p><p>Second</p></main></body></html>');
+    const source = join(dir, file);
+    if (file === "index.html") {
+      writeFileSync(source, '<html><body><div class="header-meta"></div><main><p>Alpha</p><p>Second</p></main></body></html>');
+    }
     const context = await browser.newContext({ viewport: { width: 1300, height: 1080 } });
     context.setDefaultTimeout(8000);
     context.on("dialog", dialog => dialog.accept());
@@ -37,7 +41,8 @@ describe("Galley browser review", { skip: !executablePath && "Set CHROME_BIN to 
         server.server.closeAllConnections();
         await closed;
       }
-      server = await startServer({ articleDir: dir, stateDir, port: server?.port ?? 0, quiet: true, enableHistory });
+      server = await startServer({ articleDir: dir, stateDir, port: server?.port ?? 0, quiet: true,
+        enableHistory, texEngine: "pdflatex" });
       const page = await context.newPage();
       await page.goto(server.url);
       return page;
@@ -223,24 +228,214 @@ describe("Galley browser review", { skip: !executablePath && "Set CHROME_BIN to 
     assert.deepEqual(loadDraft(paths).inserts, inserts);
   });
 
-  it("keeps independent note deletions from two HTML tabs after reload", async t => {
-    const { paths, start, context } = await review(t);
-    saveAnnotations(paths, [{ id: "a", quote: "Alpha", page: 1 }, { id: "b", quote: "Second", page: 1 }]);
+  for (const file of ["index.html", "main.tex"]) {
+    it(`keeps independent note deletions from two ${file} tabs after reload`, async t => {
+      const tex = file.endsWith(".tex");
+      if (tex && detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+      const { source, paths, start, context } = await review(t, file);
+      if (tex) writeFileSync(source, String.raw`\documentclass{article}\begin{document}Alpha Second\end{document}`);
+      saveAnnotations(paths, [{ id: "a", quote: "Alpha", page: 1 }, { id: "b", quote: "Second", page: 1 }]);
+      const first = await start();
+      const other = await context.newPage();
+      await other.goto(tex ? first.url() : first.url() + "index.html");
+      const ready = page => tex ? page.locator("#pdf-notes-btn:enabled") :
+        page.locator(".notes-trigger-btn").filter({ hasText: "Synced" });
+      for (const page of [first, other]) await ready(page).click();
+      if (!tex) assert.equal(await first.evaluate(() =>
+        Object.keys(localStorage).filter(key => key.startsWith("galley_annotations_v1:")).length), 1);
+      for (const [i, page] of [first, other].entries()) {
+        const response = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/annotations"));
+        await page.locator(tex ? ".pdf-card .del-btn" : ".ann-card .del-card-btn").nth(i).click();
+        assert.equal((await response).status(), 200);
+      }
+      assert.deepEqual(loadAnnotations(paths), []);
+      await first.reload();
+      await ready(first).waitFor();
+      assert.deepEqual(loadAnnotations(paths), []);
+    });
+  }
+
+  it("rejects deletion from a PDF tab after the port switches reviews", async t => {
+    if (detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+    const { dir, source, paths, start } = await review(t, "main.tex");
+    writeFileSync(source, String.raw`\documentclass{article}\begin{document}Alpha\end{document}`);
+    saveAnnotations(paths, [{ id: "a", page: 1 }, { id: "b", page: 1 }]);
     const first = await start();
-    const other = await context.newPage();
-    await other.goto(first.url() + "index.html");
-    const ready = page => page.locator(".notes-trigger-btn").filter({ hasText: "Synced" });
-    for (const page of [first, other]) await ready(page).click();
-    assert.equal(await first.evaluate(() =>
-      Object.keys(localStorage).filter(key => key.startsWith("galley_annotations_v1:")).length), 1);
-    for (const [i, page] of [first, other].entries()) {
-      const response = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/annotations"));
-      await page.locator(".ann-card .del-card-btn").nth(i).click();
-      assert.equal((await response).status(), 200);
+    await first.locator("#pdf-notes-btn").click();
+    const other = resolveStatePaths(dir, ".other");
+    saveAnnotations(other, [{ id: "private" }]);
+    await start(".other");
+    const response = first.waitForResponse(r => r.request().method() === "PUT");
+    await first.locator(".pdf-card .del-btn").first().click();
+    assert.equal((await response).status(), 409);
+    assert.deepEqual(loadAnnotations(other), [{ id: "private" }]);
+  });
+
+  it("rebuilds unrecorded chapters and keeps restore failures visible until a successful build", async t => {
+    if (detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+    const { dir, source, start } = await review(t, "main.tex");
+    const write = body => writeFileSync(source, "\\documentclass{article}\n\\begin{document}\n" + body + "\n\\end{document}");
+    write("\\InvalidGalleyCommand");
+    const paths = resolveStatePaths(dir, ".galley", "main.tex", true);
+    captureRevision({ rootDir: dir, stateDir: paths.stateDir, entry: "main.tex", author: "system", trigger: "initial" });
+    write("\\input{chapter}");
+    writeFileSync(join(dir, "chapter.tex"), "Before");
+    execFileSync("pdflatex", ["-interaction=batchmode", "main.tex"], { cwd: dir });
+    writeFileSync(join(dir, "chapter.tex"), "After");
+    const page = await start(undefined, true);
+    await page.locator(".textLayer span").filter({ hasText: "After" }).waitFor();
+    await page.locator("#pdf-history-btn").click();
+    await page.locator("#gh-list .galley-hist-id").filter({ hasText: "rev_0001" }).click();
+    let result;
+    await page.route("**/rev_0001/restore", async route => {
+      const response = await route.fetch();
+      result = await response.json();
+      await route.fulfill({ response });
+    });
+    await Promise.all([page.waitForEvent("load"), page.locator("#gh-restore").click()]);
+    assert.equal(result.restored, true);
+    assert.equal(result.compiled.ok, false);
+    assert.equal(result.ok, false);
+    assert.match(readFileSync(source, "utf8"), /InvalidGalleyCommand/);
+    const banner = page.locator("#pdf-build-banner");
+    await banner.filter({ hasText: /restored.*failed/i }).waitFor();
+    await page.reload();
+    await banner.waitFor();
+    write("Corrected");
+    await page.locator("#pdf-rebuild-btn").click();
+    await page.locator(".textLayer span").filter({ hasText: "Corrected" }).waitFor();
+    assert.ok(await banner.isHidden());
+  });
+
+  it("hides resolved highlights and follows open quotes across a LaTeX rebuild", async t => {
+    if (detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+    const { source, paths, start } = await review(t, "main.tex");
+    const write = body => writeFileSync(source, String.raw`\documentclass{article}
+\begin{document}
+${body}
+\end{document}`);
+    write("Mercury and Neptune.");
+    saveAnnotations(paths, ["Mercury", "Neptune"].map(quote => ({
+      id: quote, quote, page: 1, texFile: "main.tex", texLine: 3, rects: [[0.2, 0.2, 0.05, 0.02]],
+    })));
+    const page = await start();
+    const mercury = page.locator('.pdf-hl-rect[data-ann-id="Mercury"]');
+    const neptune = page.locator('.pdf-hl-rect[data-ann-id="Neptune"]');
+    const card = page.locator(".pdf-card").filter({ hasText: "Mercury" });
+    await mercury.waitFor();
+    await neptune.waitFor();
+    await page.locator("#pdf-notes-btn").click();
+    await card.getByRole("button", { name: "Resolve" }).click();
+    await card.getByRole("button", { name: "Reopen" }).waitFor();
+    await neptune.waitFor();
+    assert.equal(await mercury.count(), 0);
+    await card.getByRole("button", { name: "Reopen" }).click();
+    await mercury.waitFor();
+
+    write(String.raw`First. \newpage Second. \newpage Third. \newpage
+\vspace*{3cm}Mercury.`);
+    await page.locator("#pdf-rebuild-btn").click();
+    await page.locator('.pdf-page-wrap[data-page="4"] .pdf-hl-rect[data-ann-id="Mercury"]').waitFor();
+    await card.locator(".pdf-tag-pill").filter({ hasText: /p\.\s*4/ }).waitFor();
+    await page.locator(".pdf-card").filter({ hasText: "Neptune" }).filter({ hasText: /needs review/i }).waitFor();
+    assert.equal(await neptune.count(), 0);
+    assert.equal(await mercury.count(), 1);
+    await card.locator(".jump-btn").click();
+    await page.locator("#pdf-cur-page").filter({ hasText: "4" }).waitFor();
+    assert.equal(loadAnnotations(paths).filter(a => !a.resolved).length, 2);
+  });
+
+  it("tracks CLI decisions and follows a replaced standalone PDF in the open tab", async t => {
+    if (detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+    const { dir, paths, start } = await review(t, "paper.pdf");
+    const build = body => execFileSync("pdflatex", ["-jobname=paper", "-halt-on-error", "-interaction=batchmode",
+      String.raw`\documentclass{article}\begin{document}${body}\end{document}`], { cwd: dir });
+    build("Mercury.");
+    const page = await start();
+    const text = page.locator(".textLayer span").filter({ hasText: "Mercury" }).first();
+    await text.dblclick();
+    await text.click({ button: "right" });
+    await page.locator(".act-hl").click();
+    const original = page.locator('.pdf-page-wrap[data-page="1"] .pdf-hl-rect');
+    await original.waitFor();
+    const [{ id }] = loadAnnotations(paths);
+    const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+    for (const command of ["resolve", "reopen"]) {
+      execFileSync(process.execPath, [cli, command, "paper.pdf", id], { cwd: dir });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await original.waitFor({ state: command === "resolve" ? "detached" : "visible" });
     }
-    assert.deepEqual(loadAnnotations(paths), []);
-    await first.reload();
-    await ready(first).waitFor();
-    assert.deepEqual(loadAnnotations(paths), []);
+    build(String.raw`First. \newpage Second. \newpage Mercury.`);
+    const moved = page.locator('.pdf-page-wrap[data-page="3"] .pdf-hl-rect');
+    await moved.waitFor();
+    assert.equal(await original.count(), 0);
+    await page.reload();
+    await moved.waitFor();
+    assert.equal(await page.locator(".pdf-hl-rect").count(), 1);
+
+    // Even the surrounding words match. Only the page number differs.
+    build(String.raw`Moon Mercury. \newpage Moon Mercury.`);
+    await page.locator("#pdf-notes-btn").click();
+    const card = page.locator(".pdf-card").filter({ hasText: /needs review/i });
+    await card.waitFor();
+    assert.equal(await page.locator(".pdf-hl-rect").count(), 0);
+    await card.getByRole("button", { name: "Reattach" }).click();
+    await text.dblclick();
+    await text.click({ button: "right" });
+    await page.locator(".pdf-popover .save-btn").click();
+    await original.waitFor();
+    assert.deepEqual(loadAnnotations(paths).map(a => [a.id, a.quote]), [[id, "Mercury"]]);
+    await page.reload();
+    await original.waitFor();
+
+    // Removing the chosen occurrence must not redirect the note to the surviving one.
+    build(String.raw`Mars. \newpage Moon Mercury.`);
+    await page.reload();
+    await page.locator("#pdf-notes-btn").click();
+    await card.waitFor({ timeout: 3000 });
+    assert.equal(await page.locator(".pdf-hl-rect").count(), 0);
+  });
+
+  it("keeps LaTeX highlights precise, navigates tall windows and respects narrow preview zoom", { timeout: 30000 }, async t => {
+    if (detectTexEngine("pdflatex") !== "pdflatex") return t.skip("Requires pdflatex");
+    const { source, paths, start } = await review(t, "main.tex");
+    writeFileSync(source, String.raw`\documentclass{article}
+\begin{document}
+Alpha appears at the beginning of a long line.
+\newpage Second page. \newpage Third page.
+\end{document}`);
+    saveAnnotations(paths, [{ id: "a", page: 1, quote: "Alpha", rects: [[0.2, 0.2, 0.04, 0.02]] }]);
+    const page = await start();
+    const width = await page.locator(".pdf-hl-rect").first().evaluate(el => parseFloat(el.style.width));
+    assert.ok(width > 0 && width < 10, "Only Alpha should be highlighted");
+    for (let i = 0; i < 4; i++) await page.locator("#pdf-zoom-out").click();
+    await page.setViewportSize({ width: 1300, height: 1440 });
+    for (const [selector, expected] of [
+      ["#pdf-next-page", "2"], ["#pdf-next-page", "3"], ["#pdf-prev-page", "2"],
+      ['.pdf-page-chip[data-page="1"]', "1"], ['.pdf-page-chip[data-page="2"]', "2"],
+    ]) {
+      // A smooth jump to page 3 briefly passes page 2. Check the final position.
+      await page.evaluate(selector => new Promise(resolve => {
+        document.querySelector("#pdf-viewer-scroll").addEventListener("scrollend", () => resolve(), { once: true });
+        document.querySelector(selector).click();
+      }), selector);
+      assert.equal(await page.locator("#pdf-cur-page").textContent(), expected);
+      assert.equal(await page.locator(".pdf-page-chip.active").getAttribute("data-page"), expected);
+    }
+    await page.locator("#pdf-viewer-scroll").evaluate(el => el.scrollTop = el.scrollHeight);
+    await page.locator("#pdf-cur-page").filter({ hasText: "3" }).waitFor();
+    await page.setViewportSize({ width: 1300, height: 2050 });
+    await page.locator('.pdf-page-chip[data-page="1"]').click();
+    await page.locator("#pdf-next-page").click();
+    assert.equal(await page.locator("#pdf-cur-page").textContent(), "2");
+    await page.locator("#pdf-next-page").click();
+    assert.equal(await page.locator("#pdf-cur-page").textContent(), "3");
+    await page.setViewportSize({ width: 360, height: 700 });
+    await page.goto(page.url() + "?galley-preview=1");
+    await page.locator(".pdf-page-wrap").first().waitFor();
+    const zoom = page.locator("#pdf-zoom-val");
+    const before = parseInt(await zoom.textContent());
+    await page.locator("#pdf-zoom-out").click();
+    assert.ok(parseInt(await zoom.textContent()) <= before);
   });
 });

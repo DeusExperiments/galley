@@ -127,7 +127,7 @@
 
     async function restore(id, files) {
       try {
-        await window.galleyFlushReview?.();
+        await window.galleyFlushReview();
         const { restoredFiles } = await apiJson(`/api/history/${encodeURIComponent(id)}/restore`, {
           method: "POST",
           body: JSON.stringify({ files, includeAnnotations: includeAnnotations || files?.includes(".galley/annotations.json") }),
@@ -358,7 +358,7 @@
       ev.preventDefault();
       const label = labelInput.value.trim();
       try {
-        await window.galleyFlushReview?.();
+        await window.galleyFlushReview();
         await apiJson("/api/history/snapshot", {
           method: "POST",
           body: JSON.stringify({ label: label || undefined }),

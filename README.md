@@ -54,11 +54,15 @@ node dist/cli.js verify ./my-article/dist
 | `galley resolve <dir or file> <id>` | Marks one annotation resolved and keeps its text and location | `--state-dir .galley` |
 | `galley reopen <dir or file> <id>` | Returns a resolved annotation to open feedback | `--state-dir .galley` |
 
-Existing annotations start open. The Notes drawer and `.galley/annotations.md` keep both open and resolved notes. Resolving a note leaves the article and draft edits unchanged. Reload the viewer after CLI changes.
+Existing annotations start open. The Notes drawer and `.galley/annotations.md` keep both open and resolved notes. Resolving a note leaves the article and draft edits unchanged. PDF viewers hide resolved highlights and refresh CLI changes automatically. Reload HTML viewers after CLI changes.
 
 The studio and CLI take turns writing each review, including when several commands run in parallel. If a long build keeps the review busy, retry the command after the build finishes.
 
-If two tabs edit the same HTML draft, Galley keeps the conflicting edits in the browser. Open **Notes**, copy your edits, then choose **Discard local edits** to reload the saved draft and reconcile your changes.
+Galley checks the PDF contents so that changing a file timestamp leaves figure boxes in place. When the PDF changes, Galley looks for each open quote across all pages. For repeated quotes, all saved surrounding text must match even if only one occurrence remains. Galley uses SyncTeX to locate the current source line when available. **Jump** and **Copy Markdown** use the current locations. The original saved anchors stay intact so viewing a rebuild preserves the saved review.
+
+If the text disappeared, a match is ambiguous, or a figure box needs repositioning, open **Notes** and choose **Reattach** on the note marked **Needs review**. Select the new text and right-click, or hold **Shift** and drag a new box. Check the note and choose **Save** to update its location. Press **Esc** to cancel.
+
+If two tabs edit the same draft, Galley keeps the conflicting edits in the browser. Open **Notes**, copy your edits, then choose **Discard local edits** to reload the saved draft and reconcile your changes.
 
 For API clients, `GET /api/draft` returns `{ draft, draftHash }`. Include that `draftHash` alongside the edited `draft` in a `PUT` (replace) or `POST` (merge) and keep the new hash from each successful response. On HTTP 409, fetch the latest draft and reconcile edits before retrying. A `POST` that only appends new TeX patches can omit the hash.
 
