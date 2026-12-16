@@ -1,5 +1,47 @@
 # Review an article with an agent
 
+The [galley-feedback skill](../skills/galley-feedback/SKILL.md) describes how to
+read annotations, edit the source, check the result and handle note IDs.
+Keep the project paths and approval policy in your manuscript repository.
+
+## Set up the skill
+
+Start with a built copy of Galley. The examples use `galley` on your PATH.
+For a source checkout you can use `node /path/to/galley/dist/cli.js` instead.
+
+From the manuscript repository, copy the skill from the Galley checkout
+or the installed package. Choose the destination for your agent.
+
+```sh
+skills=.agents/skills  # For Claude Code use .claude/skills
+mkdir -p "$skills"
+cp -R /path/to/galley/skills/galley-feedback "$skills/"
+```
+
+You can invoke the skill explicitly with `$galley-feedback` in
+[Codex](https://developers.openai.com/codex/skills/) or `/galley-feedback` in
+[Claude Code](https://code.claude.com/docs/en/skills). For an agent without
+skill discovery, point its instructions directly at the local `SKILL.md`.
+
+## Configure the manuscript
+
+Add a short section to `AGENTS.md` or `CLAUDE.md`. Adapt the paths to your
+project. This example uses a LaTeX paper in `paper/` and private review data
+outside that directory.
+
+```markdown
+## Galley review
+
+When asked to review or address Galley feedback, follow the galley-feedback skill.
+Work in paper/ with main.tex as the entry file. Use
+--state-dir "$HOME/reviews/paper" for every command that reads or writes review data.
+Leave notes open until I approve the revisions.
+```
+
+For an HTML article, specify its directory and `index.html` instead. To
+delegate resolution, replace the last line with “Resolve addressed notes
+after successful verification. Leave unanswered notes open.”
+
 ## Choose the review entry
 
 For HTML, use the directory containing `index.html`. The editor and annotations

@@ -42,7 +42,9 @@ node dist/cli.js verify ./my-article/dist
    - `galley bake` uses real DOM parsing (`linkedom`) to apply `.galley/draft.json` into `index.html`, refresh the sticky table of contents, regenerate synced `index.md`, copy static assets, and strip every trace of review UI.
    - `galley verify` checks for private paths, missing or empty assets, SVG bounds errors, duplicate sentences and malformed `claim_ledger.json` records. For HTML articles, it compares headings and external URLs and checks that `index.md` includes the paragraphs and disclosure summaries from `index.html`.
 
-## Review proposals
+## Agent skill
+
+[Set up the workflow](docs/agent-workflow.md) once per project, then ask your agent to **“Address Galley feedback.”** The [galley-feedback skill](skills/galley-feedback/SKILL.md) covers LaTeX manuscripts, PDF reviews and HTML articles. It leaves notes open for your approval unless you opt into resolution after verification.
 
 To review first, ask **“Propose revisions in Galley.”** Open **Proposals** to compare versions and leave comments. **Copy revision request** works with any agent that can return JSON. To connect a local program directly, use `galley serve ./paper/main.tex --agent ./my-editor`. [See the revision protocol](docs/agent-workflow.md#connect-an-agent).
 
