@@ -1,14 +1,20 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { latestRecording, localTexInputs } from "./latex/synctex.js";
 import {
   atomicWrite,
+  emptyDraft,
+  isAnnotationList,
+  isDraftInput,
   loadAnnotations,
   loadDraft,
+  normalizeDraft,
   resolveStatePaths,
   saveAnnotations,
   saveDraft,
+  withRollback,
 } from "./state.js";
 import type {
   Annotation,
@@ -31,10 +37,13 @@ export interface HistoryPaths {
 export interface CaptureRevisionOptions {
   rootDir: string;
   stateDir: string;
+  entry?: string;
+  texInputs?: string[];
   author: HistoryAuthor;
   trigger: HistoryTrigger;
   label?: string;
   restoredFrom?: string;
+  restoredFiles?: string[];
   force?: boolean;
   pdfPath?: string;
   pdfLimit?: number;
@@ -43,13 +52,15 @@ export interface CaptureRevisionOptions {
 export interface RestoreRevisionOptions {
   rootDir: string;
   stateDir: string;
+  entry?: string;
   revId: string;
   includeAnnotations?: boolean;
   files?: string[];
   pdfPath?: string;
 }
 
-const TRACKED_TEXT_EXTS = new Set([".html", ".htm", ".md", ".tex", ".bib", ".cls", ".sty"]);
+const TEX_EXTS = new Set([".tex", ".ltx", ".bib", ".bst", ".sty", ".cls", ".def", ".tikz", ".cfg", ".clo"]);
+const TRACKED_TEXT_EXTS = new Set([".html", ".htm", ".md", ...TEX_EXTS]);
 const TRACKED_SPECIAL_FILES = new Set(["claim_ledger.json"]);
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git"]);
 const MAX_TRACKED_FILE_BYTES = 2 * 1024 * 1024;
@@ -80,34 +91,45 @@ function writeBlob(blobsDir: string, buf: Buffer): string {
   return hash;
 }
 
-function readBlob(blobsDir: string, hash: string): Buffer | null {
+function readBlob(blobsDir: string, hash: string): Buffer {
   const clean = hash.replace(/^sha256:/, "");
   const blobPath = join(blobsDir, `${clean}.gz`);
-  if (!existsSync(blobPath)) return null;
   try {
-    return gunzipSync(readFileSync(blobPath));
-  } catch {
-    return null;
+    const buf = gunzipSync(readFileSync(blobPath));
+    if (sha256Hex(buf) === clean) return buf;
+  } catch (cause) {
+    throw new Error(`Missing or damaged history blob: ${blobPath}`, { cause });
   }
+  throw new Error(`History blob checksum mismatch: ${blobPath}`);
 }
 
 export function loadHistoryIndex(stateDir: string): HistoryIndex {
-  const { indexPath } = resolveHistoryPaths(stateDir);
+  const { indexPath, blobsDir } = resolveHistoryPaths(stateDir);
   if (!existsSync(indexPath)) {
+    if (existsSync(blobsDir) && readdirSync(blobsDir).length) {
+      throw new Error("Missing history index: " + indexPath + ". Repair it before saving or restoring.");
+    }
     return { version: 1, headId: null, revisions: [] };
   }
   try {
-    const parsed = JSON.parse(readFileSync(indexPath, "utf8")) as Partial<HistoryIndex>;
-    const revisions = Array.isArray(parsed.revisions) ? parsed.revisions : [];
-    const headId =
-      typeof parsed.headId === "string"
-        ? parsed.headId
-        : revisions.length > 0
-          ? revisions[revisions.length - 1].id
-          : null;
-    return { version: 1, headId, revisions };
-  } catch {
-    return { version: 1, headId: null, revisions: [] };
+    const index = JSON.parse(readFileSync(indexPath, "utf8")) as HistoryIndex;
+    if (index.version !== 1 || !Array.isArray(index.revisions)) throw new Error("Unknown format");
+    const ids = new Set<string>();
+    const validHash = (h: unknown) => typeof h === "string" && /^(sha256:)?[a-f0-9]{64}$/.test(h);
+    for (const rev of index.revisions) {
+      if (!/^rev_\d+$/.test(rev.id) || ids.has(rev.id) || !rev.summary ||
+          !rev.files || typeof rev.files !== "object" || Array.isArray(rev.files) ||
+          !Object.values(rev.files).every(validHash) || (rev.pdfBlob !== undefined && !validHash(rev.pdfBlob)) ||
+          (rev.texInputs !== undefined && (!Array.isArray(rev.texInputs) || !rev.texInputs.every(isTexSource)))) {
+        throw new Error("Invalid revision");
+      }
+      ids.add(rev.id);
+    }
+    index.headId ??= index.revisions.at(-1)?.id ?? null;
+    if (index.headId !== null && !ids.has(index.headId)) throw new Error("Invalid head");
+    return index;
+  } catch (cause) {
+    throw new Error(`Invalid history index: ${indexPath}. Repair it before saving or restoring.`, { cause });
   }
 }
 
@@ -140,7 +162,7 @@ export function collectTrackedFiles(rootDir: string, stateDir: string): Map<stri
       if (resolve(full) === resolvedState) continue;
       let st;
       try {
-        st = statSync(full);
+        st = lstatSync(full);
       } catch {
         continue;
       }
@@ -289,8 +311,9 @@ function nextRevisionId(revisions: HistoryRevision[]): string {
   return `rev_${String(maxNum + 1).padStart(4, "0")}`;
 }
 
-function prunePdfBlobs(index: HistoryIndex, blobsDir: string, pdfLimit: number): void {
+function prunePdfBlobs(index: HistoryIndex, pdfLimit: number): Set<string> {
   const keepHashes = new Set<string>();
+  const unused = new Set<string>();
   const nonNamedPdfRevs: HistoryRevision[] = [];
 
   for (const rev of index.revisions) {
@@ -303,19 +326,45 @@ function prunePdfBlobs(index: HistoryIndex, blobsDir: string, pdfLimit: number):
     }
   }
 
-  const keptNonNamed = new Set(nonNamedPdfRevs.slice(-pdfLimit));
-  for (const rev of nonNamedPdfRevs) {
-    if (keptNonNamed.has(rev)) {
-      if (rev.pdfBlob) keepHashes.add(rev.pdfBlob);
-    } else {
-      const oldHash = rev.pdfBlob;
-      delete rev.pdfBlob;
-      if (oldHash && !keepHashes.has(oldHash)) {
-        const p = join(blobsDir, `${oldHash}.gz`);
-        if (existsSync(p)) rmSync(p, { force: true });
-      }
-    }
+  const pruneCount = Math.max(0, nonNamedPdfRevs.length - pdfLimit);
+  for (const rev of nonNamedPdfRevs.slice(pruneCount)) {
+    if (rev.pdfBlob) keepHashes.add(rev.pdfBlob);
   }
+  for (const rev of nonNamedPdfRevs.slice(0, pruneCount)) {
+    const oldHash = rev.pdfBlob;
+    delete rev.pdfBlob;
+    if (oldHash && !keepHashes.has(oldHash)) unused.add(oldHash);
+  }
+  return unused;
+}
+
+const TEX_INPUT = /\\(?:input|include|subfile|import|subimport|includefrom|inputfrom)\b\s*\{[^}]*\}(?:\s*\{[^}]*\})?|\\input\s+\S+/g;
+
+function snapshotTexInputs(opts: CaptureRevisionOptions, tracked: Map<string, Buffer>, head: HistoryRevision | null) {
+  if (opts.texInputs) return opts.texInputs;
+  const entry = opts.entry?.replace(/\.pdf$/i, ".tex");
+  if (!entry || !/\.tex$/i.test(entry) || !tracked.has(entry)) return;
+  try {
+    const record = latestRecording(join(opts.rootDir, entry.slice(0, -4)), true);
+    if (record) {
+      const built = lstatSync(record).mtimeMs;
+      const inputs = localTexInputs(opts.rootDir, entry);
+      if (inputs.every(file => (lstatSync(join(opts.rootDir, file), { throwIfNoEntry: false })?.mtimeMs ?? 0) <= built)) return inputs;
+    }
+  } catch {
+    // A missing or unreadable build record must not prevent a review from opening.
+  }
+  // A recent restore or unbuilt edit can leave the recorder pointing at another chapter.
+  // Reuse the previous list only while the input declarations still match.
+  if (!head?.texInputs?.includes(entry)) return;
+  const { blobsDir } = resolveHistoryPaths(opts.stateDir);
+  const declarations = (buf: Buffer) => buf.toString().match(TEX_INPUT)?.join("\n");
+  for (const file of head.texInputs) {
+    const buf = tracked.get(file);
+    const hash = head.files[file];
+    if (!buf || !hash || (sha256Hex(buf) !== hash && declarations(buf) !== declarations(readBlob(blobsDir, hash)))) return;
+  }
+  return head.texInputs;
 }
 
 export function captureRevision(opts: CaptureRevisionOptions): {
@@ -324,6 +373,9 @@ export function captureRevision(opts: CaptureRevisionOptions): {
 } {
   const { blobsDir } = resolveHistoryPaths(opts.stateDir);
   const index = loadHistoryIndex(opts.stateDir);
+  const paths = resolveStatePaths(opts.rootDir, opts.stateDir);
+  const annotationsCount = loadAnnotations(paths).length;
+  loadDraft(paths); // Refuse to back up a draft that cannot be restored.
   const tracked = collectTrackedFiles(opts.rootDir, opts.stateDir);
   const files: Record<string, string> = {};
 
@@ -347,9 +399,11 @@ export function captureRevision(opts: CaptureRevisionOptions): {
 
   const head = index.revisions.find((r) => r.id === index.headId) ?? index.revisions[index.revisions.length - 1] ?? null;
 
+  const texInputs = snapshotTexInputs(opts, tracked, head);
   const unchanged =
     head !== null &&
     filesEqual(head.files, files) &&
+    (!texInputs || head.texInputs?.join("\n") === texInputs.join("\n")) &&
     (pdfBlob === undefined || head.pdfBlob === pdfBlob);
 
   if (unchanged && !opts.force) {
@@ -375,15 +429,12 @@ export function captureRevision(opts: CaptureRevisionOptions): {
     if (prevHash === nextHash) continue;
     filesChanged += 1;
     if (rel.startsWith(".galley/")) continue;
-    const prevText = prevHash ? (readBlob(blobsDir, prevHash)?.toString("utf8") ?? "") : "";
-    const nextText = nextHash ? (readBlob(blobsDir, nextHash)?.toString("utf8") ?? "") : "";
+    const prevText = prevHash ? readBlob(blobsDir, prevHash).toString("utf8") : "";
+    const nextText = nextHash ? readBlob(blobsDir, nextHash).toString("utf8") : "";
     const d = computeWordDiff(prevText, nextText);
     wordsAdded += d.wordsAdded;
     wordsRemoved += d.wordsRemoved;
   }
-
-  const statePaths = resolveStatePaths(opts.rootDir, opts.stateDir);
-  const annotationsCount = loadAnnotations(statePaths).length;
 
   const revision: HistoryRevision = {
     id: nextRevisionId(index.revisions),
@@ -392,7 +443,7 @@ export function captureRevision(opts: CaptureRevisionOptions): {
     author: opts.author,
     trigger: opts.trigger,
     ...(opts.label ? { label: opts.label } : {}),
-    ...(opts.restoredFrom ? { restoredFrom: opts.restoredFrom } : {}),
+    ...(opts.restoredFrom ? { restoredFrom: opts.restoredFrom, restoredFiles: opts.restoredFiles } : {}),
     summary: {
       filesChanged,
       wordsAdded,
@@ -400,13 +451,22 @@ export function captureRevision(opts: CaptureRevisionOptions): {
       annotationsCount,
     },
     files,
+    ...(texInputs ? { texInputs } : {}),
     ...(pdfBlob ? { pdfBlob } : {}),
   };
 
   index.revisions.push(revision);
   index.headId = revision.id;
-  prunePdfBlobs(index, blobsDir, opts.pdfLimit ?? DEFAULT_PDF_HISTORY_LIMIT);
+  const unused = prunePdfBlobs(index, opts.pdfLimit ?? DEFAULT_PDF_HISTORY_LIMIT);
   saveHistoryIndex(opts.stateDir, index);
+  // The previous index still needs these PDFs until its replacement is on disk.
+  for (const hash of unused) {
+    try {
+      rmSync(join(blobsDir, hash + ".gz"), { force: true });
+    } catch (error) {
+      console.warn("Could not remove unused history PDF:", error);
+    }
+  }
 
   return { revision, created: true };
 }
@@ -433,8 +493,7 @@ export function readRevisionFile(stateDir: string, id: string, relPath: string):
   const hash = rev.files[relPath];
   if (!hash) return null;
   const { blobsDir } = resolveHistoryPaths(stateDir);
-  const buf = readBlob(blobsDir, hash);
-  return buf ? buf.toString("utf8") : null;
+  return readBlob(blobsDir, hash).toString("utf8");
 }
 
 export function readRevisionPdf(stateDir: string, id: string): Buffer | null {
@@ -479,8 +538,8 @@ export function diffRevisions(stateDir: string, fromId: string | null, toId: str
   for (const rel of allPaths) {
     const prevHash = fromRev?.files[rel];
     const nextHash = toRev.files[rel];
-    const prevText = prevHash ? (readBlob(blobsDir, prevHash)?.toString("utf8") ?? "") : "";
-    const nextText = nextHash ? (readBlob(blobsDir, nextHash)?.toString("utf8") ?? "") : "";
+    const prevText = prevHash ? readBlob(blobsDir, prevHash).toString("utf8") : "";
+    const nextText = nextHash ? readBlob(blobsDir, nextHash).toString("utf8") : "";
 
     if (prevHash === nextHash) {
       files.push({
@@ -517,101 +576,105 @@ export function diffRevisions(stateDir: string, fromId: string | null, toId: str
   };
 }
 
+function isTexSource(file: string) {
+  return typeof file === "string" && TEX_EXTS.has(extname(file).toLowerCase()) &&
+    !file.split(/[/\\]/).some(part => !part || part.startsWith(".") || SKIP_DIRS.has(part));
+}
+
+// A snapshot may contain every document. Only the revision's own build knows its inputs.
+export function restorableFiles(rootDir: string, entry = "index.html", revision?: HistoryRevision): string[] {
+  const sources = entry === "index.html" ? [entry, "index.md"]
+    : /\.tex$/i.test(entry) ? revision?.texInputs ?? [entry] : [];
+  if (entry === "index.html" && !lstatSync(join(rootDir, "data"), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    sources.push("data/claim_ledger.json");
+  }
+  return sources.length ? [...sources, ".galley/draft.json", ".galley/annotations.json"] : [];
+}
+
 export function restoreRevision(opts: RestoreRevisionOptions): {
   restoredFiles: string[];
   revision: HistoryRevision;
 } {
-  const rev = getRevision(opts.stateDir, opts.revId);
-  if (!rev) {
-    throw new Error(`Revision not found: ${opts.revId}`);
+  const { rootDir, stateDir } = opts;
+  const entry = opts.entry ?? opts.pdfPath ?? "index.html";
+  if (/\.pdf$/i.test(entry)) throw new Error("PDF reviews are read-only. Open the source to restore a version.");
+  const rev = getRevision(stateDir, opts.revId);
+  if (!rev) throw new Error(`Revision not found: ${opts.revId}`);
+  const allowed = new Set(restorableFiles(rootDir, entry, rev));
+  if (!opts.includeAnnotations) allowed.delete(".galley/annotations.json");
+  if (!allowed.has(entry) || (opts.files && (!opts.files.length ||
+      opts.files.some(file => !allowed.has(file) || !Object.hasOwn(rev.files, file))))) {
+    throw new RangeError("Select restorable files from this document and revision.");
   }
 
-  const { blobsDir } = resolveHistoryPaths(opts.stateDir);
-  const resolvedRoot = resolve(opts.rootDir);
-  const statePaths = resolveStatePaths(resolvedRoot, opts.stateDir);
-  const filterSet = opts.files && opts.files.length > 0 ? new Set(opts.files) : null;
+  const { blobsDir } = resolveHistoryPaths(stateDir);
+  const paths = resolveStatePaths(rootDir, stateDir);
+  const sources = new Map<string, Buffer>();
+  let annotations: Annotation[] | undefined;
+  let draft: DraftState | undefined;
   const restoredFiles: string[] = [];
 
-  for (const [rel, hash] of Object.entries(rev.files)) {
-    if (filterSet && !filterSet.has(rel)) continue;
-    if (rel === ".galley/annotations.json" && !opts.includeAnnotations) continue;
-
-    const buf = readBlob(blobsDir, hash);
-    if (!buf) continue;
-
+  // Validate every selected file before overwriting any source or review data.
+  for (const rel of opts.files ?? allowed) {
+    const hash = rev.files[rel];
+    if (!hash && (rel === entry || rev.texInputs?.includes(rel))) {
+      throw new Error(`Missing ${rel} in ${rev.id}. Use --file to restore individual files.`);
+    }
+    const buf = hash && readBlob(blobsDir, hash);
     if (rel === ".galley/annotations.json") {
-      try {
-        const items = JSON.parse(buf.toString("utf8")) as Annotation[];
-        if (Array.isArray(items)) {
-          saveAnnotations(statePaths, items);
-          restoredFiles.push(rel);
-        }
-      } catch {
-        continue;
+      if (!buf && !existsSync(paths.annotationsJson)) continue;
+      const items = buf ? JSON.parse(buf.toString("utf8")) : [];
+      if (!isAnnotationList(items)) throw new Error(`Invalid annotations in ${rev.id}`);
+      annotations = items;
+    } else if (rel === ".galley/draft.json") {
+      if (!buf && !existsSync(paths.draftJson)) continue;
+      const raw = buf ? JSON.parse(buf.toString("utf8")) : { ...emptyDraft(), updatedAt: Date.now() };
+      if (!isDraftInput(raw)) throw new Error(`Invalid draft in ${rev.id}`);
+      draft = normalizeDraft(raw);
+    } else {
+      if (!buf) continue;
+      if (!opts.files && rel === entry && /\.tex$/i.test(entry) &&
+          !rev.texInputs?.some(file => file !== entry && /\.(tex|ltx)$/i.test(file)) && buf.toString().match(TEX_INPUT)) {
+        throw new Error("This revision lacks recorded LaTeX inputs. Use --file to restore individual files.");
       }
-      continue;
-    }
-
-    if (rel === ".galley/draft.json") {
-      try {
-        const draft = JSON.parse(buf.toString("utf8")) as DraftState;
-        if (draft && typeof draft === "object") {
-          saveDraft(statePaths, draft);
-          restoredFiles.push(rel);
+      let path = resolve(rootDir);
+      for (const part of rel.split(/[/\\]/)) {
+        path = join(path, part);
+        if (!part || part.startsWith(".") || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+          throw new Error(`Cannot restore linked or invalid path: ${rel}`);
         }
-      } catch {
-        continue;
       }
-      continue;
+      sources.set(path, buf);
     }
-
-    const targetPath = resolve(resolvedRoot, rel);
-    if (targetPath !== resolvedRoot && !targetPath.startsWith(`${resolvedRoot}${sep}`)) {
-      continue;
-    }
-    mkdirSync(dirname(targetPath), { recursive: true });
-    atomicWrite(targetPath, buf.toString("utf8"));
     restoredFiles.push(rel);
   }
 
-  if (
-    !filterSet &&
-    opts.includeAnnotations &&
-    !(".galley/annotations.json" in rev.files) &&
-    existsSync(statePaths.annotationsJson)
-  ) {
-    saveAnnotations(statePaths, []);
+  // The active PDF predates the restore. The studio recompiles only after this returns.
+  const before = captureRevision({ rootDir, stateDir, entry, author: "human", trigger: "autosave", pdfPath: opts.pdfPath });
+  for (const rel of restoredFiles) {
+    const hash = before.revision.files[rel];
+    if (hash) readBlob(blobsDir, hash);
+    else if (!rel.startsWith(".galley/") && existsSync(join(rootDir, rel))) {
+      throw new Error("Cannot back up " + rel + " before restoring.");
+    }
   }
-  if (!filterSet && !(".galley/draft.json" in rev.files) && existsSync(statePaths.draftJson)) {
-    const empty = loadDraft(statePaths);
-    saveDraft(statePaths, {
-      ...empty,
-      updatedAt: Date.now(),
-      meta: {},
-      headings: {},
-      sections: [],
-      blocks: {},
-      inserts: [],
-      snapshotParagraphs: [],
+  return withRollback(write => {
+    for (const [path, buf] of sources) write(path, buf);
+    if (annotations) saveAnnotations(paths, annotations, write);
+    if (draft) saveDraft(paths, draft, write);
+
+    const label = rev.label ? `Restored "${rev.label}" (${rev.id})` : `Restored from ${rev.id}`;
+    const { revision } = captureRevision({
+      rootDir, stateDir, entry, texInputs: opts.files ? undefined : rev.texInputs,
+      author: "human",
+      trigger: "restore",
+      label,
+      restoredFrom: rev.id,
+      restoredFiles,
+      force: true,
     });
-  }
-
-  const label = rev.label
-    ? `Restored "${rev.label}" (${rev.id})`
-    : `Restored from ${rev.id}`;
-
-  const { revision } = captureRevision({
-    rootDir: opts.rootDir,
-    stateDir: opts.stateDir,
-    author: "human",
-    trigger: "restore",
-    label,
-    restoredFrom: rev.id,
-    force: true,
-    pdfPath: opts.pdfPath,
+    return { restoredFiles, revision };
   });
-
-  return { restoredFiles, revision };
 }
 
 export function formatDiffMarkdown(diff: RevisionDiff): string {

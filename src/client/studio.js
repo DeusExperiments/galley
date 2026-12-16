@@ -193,6 +193,16 @@
     let syncReady = false;
     let draftSaveTimer = null;
 
+    // Do not merge pre-restore edits back into the revision on reload.
+    window.addEventListener("galley-restore", ({ detail }) => {
+      if (detail.includes(".galley/annotations.json")) localStorage.removeItem(STORAGE_KEY);
+      if (detail.includes(".galley/draft.json")) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      }
+    });
+
     function loadDraft() {
       const empty = { version: 1, updatedAt: 0, meta: {}, headings: {}, sections: [], blocks: {}, inserts: [], snapshotParagraphs: [] };
       try {
