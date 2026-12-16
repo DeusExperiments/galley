@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
@@ -250,11 +251,12 @@ async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; data: unk
   }
 }
 
-export function injectStudioAssets(html: string): string {
+export function injectStudioAssets(html: string, projectId = ""): string {
   let out = html;
   const cssTag = '<link rel="stylesheet" href="/__galley/studio.css" data-galley-injected="1">';
   const histCssTag = '<link rel="stylesheet" href="/__galley/history.css" data-galley-injected="1">';
-  const jsTag = '<script src="/__galley/studio.js" defer data-galley-injected="1"></script>';
+  const identity = /^[a-f0-9]{64}$/.test(projectId) ? ` data-galley-project="${projectId}"` : "";
+  const jsTag = `<script src="/__galley/studio.js" defer data-galley-injected="1"${identity}></script>`;
   const histJsTag = '<script src="/__galley/history.js" defer data-galley-injected="1"></script>';
 
   if (!out.includes("/__galley/studio.css")) {
@@ -283,6 +285,9 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const enableHistory = opts.enableHistory ?? true;
   const watchExternal = opts.watchExternal ?? true;
   const statePaths = resolveStatePaths(rootDir, opts.stateDir ?? ".galley");
+  const projectId = createHash("sha256")
+    .update(JSON.stringify([rootDir, resolve(statePaths.stateDir), ...(isPdfLike ? [serverMode, activePdfPath] : [])]))
+    .digest("hex");
   const clientDir = getClientAssetDir();
   const pdfJsRoot = getPdfJsRoot();
   const sseClients = new Set<ServerResponse>();
@@ -441,6 +446,13 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     const method = (req.method ?? "GET").toUpperCase();
     const rawUrl = req.url ?? "/";
     const cleanPath = decodeURIComponent(rawUrl.split("?", 1)[0] || "/");
+
+    // EventSource cannot send custom headers.
+    const project = req.headers["x-galley-project"] ??
+      (cleanPath === "/api/latex/events" ? new URLSearchParams(rawUrl.split("?")[1]).get("project") : null);
+    if (project != null && project !== projectId) {
+      return sendText(res, 409, "The active Galley project changed. Reload before editing.");
+    }
 
     if (method === "OPTIONS") {
       if (
@@ -889,7 +901,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         sendText(res, 404, "Missing PDF studio viewer");
         return;
       }
-      const body = readFileSync(viewerPath);
+      const body = Buffer.from(readFileSync(viewerPath, "utf8").replace("{{projectId}}", projectId));
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -920,7 +932,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     const mime = MIME_TYPES[ext] ?? "application/octet-stream";
     let body: Buffer = readFileSync(filePath);
     if (injectStudio && (ext === ".html" || ext === ".htm")) {
-      body = Buffer.from(injectStudioAssets(body.toString("utf8")), "utf8");
+      body = Buffer.from(injectStudioAssets(body.toString("utf8"), projectId), "utf8");
     }
 
     res.writeHead(200, {
