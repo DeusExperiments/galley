@@ -9,3 +9,5 @@ const dstAssets = resolve(root, "dist", "client");
 
 mkdirSync(dstAssets, { recursive: true });
 cpSync(srcAssets, dstAssets, { recursive: true });
+
+cpSync(resolve(root,'node_modules/katex/dist'),resolve(dstAssets,'katex'),{recursive:true});

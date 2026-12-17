@@ -1,0 +1,2 @@
+# Galley's figure renderer: pinned to the inspected upstream revision.
+figkit @ git+https://github.com/devichand579/figkit.git@6f09492602379f0e7e6f9c2fc537e87e76ebfbf0

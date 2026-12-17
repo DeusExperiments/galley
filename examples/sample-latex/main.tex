@@ -1,0 +1,39 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage[colorlinks=true,linkcolor=teal]{hyperref}
+\title{A Small Paper for Human--Agent Editing}
+\author{Galley demonstration}
+\date{}
+\begin{document}
+\maketitle
+\begin{abstract}
+This sample demonstrates a writing workflow in which an agent proposes changes and a human reviews them in context. The examples are illustrative, not experimental findings.
+\end{abstract}
+\section{The idea}
+A useful writing assistant should preserve the author's intent while helping to clarify the argument. Small, reviewable changes make this collaboration easier to follow.
+
+This paragraph is deliberately wordy and could probably be made more concise without losing the main point that reviewing small changes is easier than reviewing a completely rewritten article.
+
+\section{An illustrative objective}
+We can describe the editing goal with a simple illustrative expression:
+\begin{equation}
+Q = \alpha C + \beta F - \gamma U,
+\end{equation}
+where $C$ denotes clarity, $F$ denotes fidelity to the author's intent, and $U$ denotes unnecessary changes. This is a conceptual diagram in mathematical form, not a measured model.
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Step & Human role & Agent role \\
+\hline
+Plan & Choose a direction & Suggest an outline \\
+Edit & Review proposals & Offer focused changes \\
+Finish & Verify and approve & Check consistency \\
+\hline
+\end{tabular}
+\end{center}
+\newpage
+\input{sections/discussion}
+\end{document}

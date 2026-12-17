@@ -1,4 +1,6 @@
 import * as pdfjsLib from "/__galley/pdfjs/pdf.min.mjs";
+import { createProofInline } from "/__galley/proof-inline.js";
+import "/__galley/review-ui.js";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/__galley/pdfjs/pdf.worker.min.mjs";
 
@@ -23,14 +25,53 @@ const drawerList = document.getElementById("pdf-drawer-list");
 const toastEl = document.getElementById("pdf-toast");
 
 let pdfDoc = null;
-let docInfo = { mode: "pdf", title: "PDF Proof", hasSyncTex: false, texEntry: null };
+let docInfo = {
+  mode: "pdf",
+  title: "PDF Proof",
+  hasSyncTex: false,
+  texEntry: null,
+};
 let scale = 1.25;
+let fitInitialPage = true;
 let boxMode = false;
 let annotations = [];
+let persistedAnnotations = [];
 let draftState = null;
 let pageViews = new Map();
 let activePopup = null;
 let toastTimer = null;
+const embedded = window.parent !== window;
+const proofInline = createProofInline({
+  embedded,
+  mode: () => docInfo.mode,
+  pages: () => pageViews,
+  scale: () => scale,
+  boxMode: () => boxMode,
+  inverse: resolveSyncTexInverse,
+  toast: showToast,
+  render: () => renderPdf(true),
+});
+window.GalleyProofInline = proofInline;
+if (embedded) {
+  document.body.classList.add("pdf-embedded");
+  const contents = document.createElement("button");
+  contents.className = "pdf-btn";
+  contents.textContent = "Contents";
+  contents.onclick = () => document.body.classList.toggle("pdf-show-outline");
+  document.querySelector(".pdf-controls").prepend(contents);
+}
+function notifyParent(type, annotation) {
+  if (embedded)
+    window.parent.postMessage({ type, annotation }, location.origin);
+}
+function appendMedia(host, ann) {
+  if (!/^assets\/galley\/[\w.-]+$/.test(ann.mediaPath || "")) return;
+  const img = document.createElement("img");
+  img.src = "/" + ann.mediaPath;
+  img.alt = ann.note || "Attached media";
+  img.style.cssText = "max-width:100%;max-height:240px;object-fit:contain";
+  host.append(img);
+}
 
 function showToast(msg) {
   toastEl.textContent = msg;
@@ -74,16 +115,29 @@ async function copyText(txt) {
 
 async function syncAnnotations(method = "PUT") {
   const res = await fetch("/api/annotations", {
-    method,
+    method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ annotations }),
+    body: JSON.stringify({
+      changes: {
+        upsert: annotations.filter(
+          (a) =>
+            JSON.stringify(a) !==
+            JSON.stringify(persistedAnnotations.find((old) => old.id === a.id)),
+        ),
+        deleteIds: persistedAnnotations
+          .filter((old) => !annotations.some((a) => a.id === old.id))
+          .map((a) => a.id),
+      },
+    }),
   });
   if (res.ok) {
     const data = await res.json();
     annotations = data.annotations || annotations;
+    persistedAnnotations = structuredClone(annotations);
   }
   updateNotesUi();
   await renderAllAnnotationOverlays();
+  notifyParent("galley:notes-changed");
 }
 
 async function loadState() {
@@ -96,12 +150,14 @@ async function loadState() {
   if (annRes.ok) {
     const d = await annRes.json();
     annotations = d.annotations || [];
+    persistedAnnotations = structuredClone(annotations);
   }
   if (draftRes.ok) {
     const d = await draftRes.json();
     draftState = d.draft || null;
   }
-  docTitleEl.textContent = docInfo.title || docInfo.pdfName || "Galley PDF Studio";
+  docTitleEl.textContent =
+    docInfo.title || docInfo.pdfName || "Galley PDF Studio";
   document.title = `${docTitleEl.textContent} · Galley`;
   modePillEl.textContent = docInfo.mode === "latex" ? "LaTeX + PDF" : "PDF";
   synctexPillEl.hidden = !docInfo.hasSyncTex;
@@ -116,7 +172,8 @@ function updateNotesUi() {
 }
 
 function formatAllMarkdown() {
-  if (!annotations.length) return "# Galley Review Annotations\n\n_No annotations yet._\n";
+  if (!annotations.length)
+    return "# Galley Review Annotations\n\n_No annotations yet._\n";
   const lines = ["# Galley Review Annotations", ""];
   for (const ann of annotations) {
     const tag = `**${formatTag(ann)}**`;
@@ -139,7 +196,9 @@ function formatAllMarkdown() {
 
 function renderDrawer() {
   drawerList.innerHTML = "";
-  const texPatches = Array.isArray(draftState?.texPatches) ? draftState.texPatches : [];
+  const texPatches = Array.isArray(draftState?.texPatches)
+    ? draftState.texPatches
+    : [];
   if (texPatches.length > 0) {
     const patchCard = document.createElement("div");
     patchCard.className = "pdf-card kind-edit";
@@ -154,8 +213,10 @@ function renderDrawer() {
 
   if (!annotations.length) {
     const empty = document.createElement("div");
-    empty.style.cssText = "font-size:13px;color:#525866;padding:18px 6px;text-align:center;";
-    empty.textContent = "Select text on any page and right-click, or use Box mode to mark figures and equations.";
+    empty.style.cssText =
+      "font-size:13px;color:#525866;padding:18px 6px;text-align:center;";
+    empty.textContent =
+      "Select text on any page and right-click, or use Box mode to mark figures and equations.";
     drawerList.appendChild(empty);
     return;
   }
@@ -190,17 +251,20 @@ function renderDrawer() {
     if (ann.note) {
       card.querySelector(".pdf-card-note").textContent = ann.note;
     }
-    card.querySelector(".jump-btn").addEventListener("click", () => jumpToAnnotation(ann));
+    card
+      .querySelector(".jump-btn")
+      .addEventListener("click", () => jumpToAnnotation(ann));
     card.querySelector(".del-btn").addEventListener("click", async () => {
       annotations = annotations.filter((a) => a.id !== ann.id);
       await syncAnnotations("PUT");
       showToast("Removed annotation");
     });
+    appendMedia(card, ann);
     drawerList.appendChild(card);
   });
 }
 
-async function resolveSyncTexInverse(pageNum, normX, normY) {
+async function resolveSyncTexInverse(pageNum, normX, normY, quote = "") {
   if (!docInfo.hasSyncTex) return null;
   const pv = pageViews.get(pageNum);
   if (!pv) return null;
@@ -208,7 +272,7 @@ async function resolveSyncTexInverse(pageNum, normX, normY) {
   const yPt = normY * pv.baseHeight;
   try {
     const res = await fetch(
-      `/api/synctex/inverse?page=${pageNum}&x=${xPt.toFixed(2)}&y=${yPt.toFixed(2)}`,
+      `/api/synctex/inverse?page=${pageNum}&x=${xPt.toFixed(2)}&y=${yPt.toFixed(2)}&quote=${encodeURIComponent(quote)}`,
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -309,7 +373,14 @@ async function resolveAnnotationGeometry(ann) {
     if (box && pv) {
       return {
         page: box.page,
-        rects: [[box.x / pv.baseWidth, box.y / pv.baseHeight, box.width / pv.baseWidth, box.height / pv.baseHeight]],
+        rects: [
+          [
+            box.x / pv.baseWidth,
+            box.y / pv.baseHeight,
+            box.width / pv.baseWidth,
+            box.height / pv.baseHeight,
+          ],
+        ],
       };
     }
   }
@@ -356,9 +427,16 @@ function jumpToAnnotation(ann) {
   }
 }
 
-function openComposer(draftAnn, x, y) {
+function openInlineEditor(annotation, x, y) {
   closePopup();
-  let selectedColor = draftAnn.color || (draftAnn.kind === "region" ? "teal" : "yellow");
+  void proofInline.start(annotation, { x, y });
+}
+function openComposer(draftAnn, x, y) {
+  draftAnn.document ||= draftAnn.texFile || docInfo.texEntry || docInfo.pdfName;
+  notifyParent("galley:selection", draftAnn);
+  closePopup();
+  let selectedColor =
+    draftAnn.color || (draftAnn.kind === "region" ? "teal" : "yellow");
   const pop = document.createElement("div");
   pop.className = "pdf-popover";
   const isEdit = draftAnn.kind === "edit";
@@ -392,7 +470,9 @@ function openComposer(draftAnn, x, y) {
   pop.querySelectorAll(".pdf-swatch").forEach((sw) => {
     sw.addEventListener("click", () => {
       selectedColor = sw.dataset.color;
-      pop.querySelectorAll(".pdf-swatch").forEach((b) => b.classList.toggle("active", b === sw));
+      pop
+        .querySelectorAll(".pdf-swatch")
+        .forEach((b) => b.classList.toggle("active", b === sw));
     });
   });
 
@@ -400,7 +480,9 @@ function openComposer(draftAnn, x, y) {
   pop.querySelector(".save-btn").addEventListener("click", async () => {
     const ann = {
       ...draftAnn,
-      id: draftAnn.id || `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      id:
+        draftAnn.id ||
+        `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       color: selectedColor,
       note: noteTa.value.trim(),
       ...(isEdit ? { replacement: replTa.value.trim() } : {}),
@@ -452,9 +534,12 @@ function openViewer(ann, x, y) {
   }
   if (ann.note) pop.querySelector(".pdf-card-note").textContent = ann.note;
 
+  appendMedia(pop, ann);
   const editTexBtn = pop.querySelector(".edit-tex-btn");
   if (editTexBtn) {
-    editTexBtn.addEventListener("click", () => openTexSourceEditor(ann.texFile, ann.texLine, x, y));
+    editTexBtn.addEventListener("click", () =>
+      openTexSourceEditor(ann.texFile, ann.texLine, x, y),
+    );
   }
   pop.querySelector(".del-btn").addEventListener("click", async () => {
     annotations = annotations.filter((a) => a.id !== ann.id);
@@ -462,7 +547,9 @@ function openViewer(ann, x, y) {
     await syncAnnotations("PUT");
     showToast("Deleted annotation");
   });
-  pop.querySelector(".edit-btn").addEventListener("click", () => openComposer(ann, x, y));
+  pop
+    .querySelector(".edit-btn")
+    .addEventListener("click", () => openComposer(ann, x, y));
   pop.querySelector(".close-btn").addEventListener("click", closePopup);
 
   document.body.appendChild(pop);
@@ -510,11 +597,16 @@ async function openTexSourceEditor(texFile, texLine, x, y) {
       replacement: ta.value,
       createdAt: Date.now(),
     };
-    const nextPatches = [...(Array.isArray(draftState?.texPatches) ? draftState.texPatches : []), patch];
+    const nextPatches = [
+      ...(Array.isArray(draftState?.texPatches) ? draftState.texPatches : []),
+      patch,
+    ];
     const r = await fetch("/api/draft", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ draft: { updatedAt: Date.now(), texPatches: nextPatches } }),
+      body: JSON.stringify({
+        draft: { updatedAt: Date.now(), texPatches: nextPatches },
+      }),
     });
     if (r.ok) {
       const d = await r.json();
@@ -525,25 +617,27 @@ async function openTexSourceEditor(texFile, texLine, x, y) {
     closePopup();
   });
 
-  pop.querySelector(".apply-rebuild-btn").addEventListener("click", async () => {
-    const r = await fetch("/api/latex/source", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        file: src.file,
-        startLine: src.startLine,
-        endLine: src.endLine,
-        original: src.snippet,
-        replacement: ta.value,
-      }),
+  pop
+    .querySelector(".apply-rebuild-btn")
+    .addEventListener("click", async () => {
+      const r = await fetch("/api/latex/source", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          file: src.file,
+          startLine: src.startLine,
+          endLine: src.endLine,
+          original: src.snippet,
+          replacement: ta.value,
+        }),
+      });
+      closePopup();
+      if (r.ok) {
+        showToast(`Updated ${src.file} — rebuilding PDF...`);
+      } else {
+        showToast(`Edit failed: ${await r.text()}`);
+      }
     });
-    closePopup();
-    if (r.ok) {
-      showToast(`Updated ${src.file} — rebuilding PDF...`);
-    } else {
-      showToast(`Edit failed: ${await r.text()}`);
-    }
-  });
 
   document.body.appendChild(pop);
   clampPopup(pop, x, y);
@@ -561,7 +655,9 @@ function captureSelectionOnPage(pageNum) {
   const range = sel.getRangeAt(0);
   if (!pv.wrap.contains(range.commonAncestorContainer)) return null;
   const pageRect = pv.wrap.getBoundingClientRect();
-  const rawRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
+  const rawRects = Array.from(range.getClientRects()).filter(
+    (r) => r.width > 1 && r.height > 1,
+  );
   if (!rawRects.length) return null;
   const rects = rawRects.map((r) => [
     Math.max(0, (r.left - pageRect.left) / pageRect.width),
@@ -576,11 +672,17 @@ async function openContextMenu(selInfo, x, y) {
   closePopup();
   const firstRect = selInfo.rects[0];
   const syncLoc = firstRect
-    ? await resolveSyncTexInverse(selInfo.page, firstRect[0] + firstRect[2] * 0.5, firstRect[1] + firstRect[3] * 0.5)
+    ? await resolveSyncTexInverse(
+        selInfo.page,
+        firstRect[0] + firstRect[2] * 0.5,
+        firstRect[1] + firstRect[3] * 0.5,
+        selInfo.quote,
+      )
     : null;
 
   const baseAnn = {
     targetKind: docInfo.mode === "latex" ? "latex" : "pdf",
+    document: syncLoc?.file || docInfo.texEntry || docInfo.pdfName,
     page: selInfo.page,
     quote: selInfo.quote,
     rects: selInfo.rects,
@@ -589,17 +691,29 @@ async function openContextMenu(selInfo, x, y) {
 
   const menu = document.createElement("div");
   menu.className = "pdf-ctx-menu";
-  const snip = selInfo.quote.length > 34 ? `${selInfo.quote.slice(0, 34)}...` : selInfo.quote;
+  const snip =
+    selInfo.quote.length > 34
+      ? `${selInfo.quote.slice(0, 34)}...`
+      : selInfo.quote;
   menu.innerHTML = `
     <div class="pdf-ctx-head"></div>
+    ${embedded ? `<button type="button" class="pdf-ctx-btn act-agent">Ask agent</button><button type="button" class="pdf-ctx-btn act-direct">Edit text inline</button>` : ""}
     <button type="button" class="pdf-ctx-btn primary act-ann"><span>Add annotation</span><span>✎</span></button>
     <button type="button" class="pdf-ctx-btn act-edit"><span>Propose replacement</span><span>✍</span></button>
     ${syncLoc && docInfo.mode === "latex" ? `<button type="button" class="pdf-ctx-btn act-tex"><span>Edit LaTeX (${syncLoc.file}:${syncLoc.line})</span><span>{}</span></button>` : ""}
     <button type="button" class="pdf-ctx-btn act-hl"><span>Highlight only</span><span>●</span></button>
     <button type="button" class="pdf-ctx-btn act-copy"><span>Copy quote with ${formatTag(baseAnn)}</span></button>
   `;
-  menu.querySelector(".pdf-ctx-head").textContent = `${formatTag(baseAnn)} · "${snip}"`;
+  menu.querySelector(".pdf-ctx-head").textContent =
+    `${formatTag(baseAnn)} · "${snip}"`;
 
+  menu.querySelector(".act-direct")?.addEventListener("click", () => {
+    openInlineEditor(baseAnn, x, y);
+  });
+  menu.querySelector(".act-agent")?.addEventListener("click", () => {
+    closePopup();
+    notifyParent("galley:ask", baseAnn);
+  });
   menu.querySelector(".act-ann").addEventListener("click", () => {
     openComposer({ ...baseAnn, kind: "highlight", color: "yellow" }, x, y);
   });
@@ -608,7 +722,9 @@ async function openContextMenu(selInfo, x, y) {
   });
   const texBtn = menu.querySelector(".act-tex");
   if (texBtn && syncLoc) {
-    texBtn.addEventListener("click", () => openTexSourceEditor(syncLoc.file, syncLoc.line, x, y));
+    texBtn.addEventListener("click", () =>
+      openTexSourceEditor(syncLoc.file, syncLoc.line, x, y),
+    );
   }
   menu.querySelector(".act-hl").addEventListener("click", async () => {
     annotations.push({
@@ -774,9 +890,15 @@ function syncCurrentPageFromScroll() {
 }
 
 async function renderPdf(preserveScroll = false) {
+  if (proofInline.isEditing()) {
+    proofInline.deferRender();
+    return;
+  }
   const prevScrollTop = viewerScroll.scrollTop;
   const cacheBust = Date.now();
-  const loadingTask = pdfjsLib.getDocument(`/ __galley/document.pdf?t=${cacheBust}`.replace("/ ", "/"));
+  const loadingTask = pdfjsLib.getDocument(
+    `/ __galley/document.pdf?t=${cacheBust}`.replace("/ ", "/"),
+  );
   pdfDoc = await loadingTask.promise;
 
   totalPagesEl.textContent = String(pdfDoc.numPages);
@@ -791,6 +913,14 @@ async function renderPdf(preserveScroll = false) {
   for (let p = 1; p <= pdfDoc.numPages; p++) {
     const page = await pdfDoc.getPage(p);
     const baseVp = page.getViewport({ scale: 1 });
+    if (embedded && fitInitialPage) {
+      scale = Math.max(
+        0.35,
+        Math.min(1.25, (viewerScroll.clientWidth - 48) / baseVp.width),
+      );
+      fitInitialPage = false;
+      zoomValEl.textContent = `${Math.round(scale * 100)}%`;
+    }
     const vp = page.getViewport({ scale });
 
     const wrap = document.createElement("div");
@@ -836,7 +966,31 @@ async function renderPdf(preserveScroll = false) {
       viewport: vp,
     });
     await tl.render();
+    textContent.items
+      .filter((item) => "str" in item)
+      .forEach((item, index) => {
+        const span = tl.textDivs[index];
+        if (!span) return;
+        try {
+          const font = page.commonObjs.get(item.fontName);
+          if (
+            font.fallbackName === "serif" ||
+            /Times|Roman|CMR|CMTI|CMBX|Palatino|Garamond|Georgia/i.test(
+              font.name || "",
+            )
+          )
+            span.dataset.proofFont = '"Times New Roman", serif';
+          else if (/Courier|Mono|CMTT/i.test(font.name || ""))
+            span.dataset.proofFont = "ui-monospace, monospace";
+        } catch {
+          /* Keep PDF.js's fallback when a font has no accessible metadata. */
+        }
+      });
 
+    wrap.addEventListener("mouseup", () => {
+      const annotation = captureSelectionOnPage(p);
+      if (annotation) notifyParent("galley:selection", annotation);
+    });
     wrap.addEventListener("contextmenu", async (ev) => {
       const selInfo = captureSelectionOnPage(p);
       if (selInfo) {
@@ -847,13 +1001,39 @@ async function renderPdf(preserveScroll = false) {
       if (docInfo.mode === "latex" && docInfo.hasSyncTex) {
         ev.preventDefault();
         const r = wrap.getBoundingClientRect();
-        const loc = await resolveSyncTexInverse(p, (ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height);
+        const loc = await resolveSyncTexInverse(
+          p,
+          (ev.clientX - r.left) / r.width,
+          (ev.clientY - r.top) / r.height,
+        );
         if (loc) {
           await openTexSourceEditor(loc.file, loc.line, ev.clientX, ev.clientY);
         }
       }
     });
 
+    wrap.addEventListener("dragover", (e) => {
+      if (e.dataTransfer.types.includes("text/galley-figure"))
+        e.preventDefault();
+    });
+    wrap.addEventListener("drop", (e) => {
+      const id = e.dataTransfer.getData("text/galley-figure");
+      if (!id) return;
+      e.preventDefault();
+      const r = wrap.getBoundingClientRect();
+      window.parent.postMessage(
+        {
+          type: "galley:latex-move",
+          id,
+          position: {
+            page: p,
+            x: ((e.clientX - r.left) / r.width) * baseVp.width,
+            y: ((e.clientY - r.top) / r.height) * baseVp.height,
+          },
+        },
+        location.origin,
+      );
+    });
     attachBoxDrawing(wrap, p);
     pageViews.set(p, {
       wrap,
@@ -862,11 +1042,15 @@ async function renderPdf(preserveScroll = false) {
       baseWidth: baseVp.width,
       baseHeight: baseVp.height,
     });
+    proofInline.attach(p, pageViews.get(p));
   }
 
   if (preserveScroll) viewerScroll.scrollTop = prevScrollTop;
   await renderAllAnnotationOverlays();
   syncCurrentPageFromScroll();
+  paintLayout();
+  proofInline.paintReview();
+  notifyParent("galley:proof-ready");
 }
 
 function connectLatexEvents() {
@@ -911,15 +1095,21 @@ boxToggleBtn.addEventListener("click", () => {
   showToast(boxMode ? "Box mode on — drag on any page" : "Box mode off");
 });
 notesBtn.addEventListener("click", () => drawer.classList.toggle("open"));
-document.getElementById("pdf-drawer-close").addEventListener("click", () => drawer.classList.remove("open"));
+document
+  .getElementById("pdf-drawer-close")
+  .addEventListener("click", () => drawer.classList.remove("open"));
 historyBtn.addEventListener("click", () => {
-  if (typeof window.__openGalleyHistory === "function") window.__openGalleyHistory();
+  if (typeof window.__openGalleyHistory === "function")
+    window.__openGalleyHistory();
 });
 document.getElementById("pdf-copy-md").addEventListener("click", async () => {
-  if (await copyText(formatAllMarkdown())) showToast("Copied all annotations as Markdown");
+  if (await copyText(formatAllMarkdown()))
+    showToast("Copied all annotations as Markdown");
 });
 document.getElementById("pdf-export-json").addEventListener("click", () => {
-  const blob = new Blob([JSON.stringify(annotations, null, 2)], { type: "application/json" });
+  const blob = new Blob([JSON.stringify(annotations, null, 2)], {
+    type: "application/json",
+  });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -949,7 +1139,9 @@ rebuildBtn.addEventListener("click", async () => {
   }
 });
 
-viewerScroll.addEventListener("scroll", syncCurrentPageFromScroll, { passive: true });
+viewerScroll.addEventListener("scroll", syncCurrentPageFromScroll, {
+  passive: true,
+});
 document.addEventListener("mousedown", (ev) => {
   if (activePopup && !activePopup.contains(ev.target)) closePopup();
 });
@@ -957,6 +1149,185 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") closePopup();
 });
 
+let editableLayout = { objects: [] };
+function paintLayout() {
+  document
+    .querySelectorAll(".pdf-edit-object,.pdf-text-cover")
+    .forEach((el) => el.remove());
+  for (const object of editableLayout.objects) {
+    const pv = pageViews.get(object.page);
+    if (!pv) continue;
+    const el = document.createElement("div");
+    el.className = "pdf-edit-object";
+    el.dataset.objectId = object.id;
+    el.dataset.kind = object.kind;
+    const [x, y, w, h] = object.box;
+    el.style.cssText = `position:absolute;left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${h * 100}%;z-index:9;border:1px dashed #168078;box-sizing:border-box;cursor:move;${object.cover ? "background:white;" : ""}`;
+    if (object.coverBox) {
+      const mask = document.createElement("div");
+      mask.className = "pdf-text-cover";
+      const [cx, cy, cw, ch] = object.coverBox;
+      mask.style.cssText = `position:absolute;left:${cx * 100}%;top:${cy * 100}%;width:${cw * 100}%;height:${ch * 100}%;background:white;z-index:8`;
+      pv.wrap.append(mask);
+    }
+    if (object.kind === "image") {
+      const img = document.createElement("img");
+      img.src = "/" + object.path;
+      img.draggable = false;
+      img.style.cssText = "width:100%;height:100%;pointer-events:none";
+      el.append(img);
+    } else {
+      const text = document.createElement("div");
+      text.className = "pdf-object-text";
+      text.textContent = object.lines?.join("\n") || object.text;
+      text.style.fontFamily =
+        object.font === "serif"
+          ? "Times New Roman, serif"
+          : "Helvetica, Arial, sans-serif";
+      text.style.fontSize = `${(object.size || 12) * scale}px`;
+      text.onclick = (e) => {
+        e.stopPropagation();
+        void proofInline.start(
+          {
+            id: object.anchorId || `object-${object.id}`,
+            page: object.page,
+            quote: object.text,
+            rects: [object.box],
+          },
+          { x: e.clientX, y: e.clientY },
+        );
+      };
+      el.append(text);
+    }
+    const moveHandle = document.createElement("button");
+    moveHandle.title = "Move object";
+    moveHandle.textContent = "↕";
+    moveHandle.style.cssText = "position:absolute;left:0;top:-24px;cursor:move";
+    el.append(moveHandle);
+    const resize = document.createElement("button");
+    resize.title = "Resize object";
+    resize.textContent = "↘";
+    resize.style.cssText =
+      "position:absolute;bottom:0;right:0;cursor:nwse-resize";
+    el.append(resize);
+    const remove = document.createElement("button");
+    remove.textContent = "×";
+    remove.title = "Remove object";
+    remove.style.cssText = "position:absolute;right:0;top:-24px";
+    remove.onclick = (e) => {
+      e.stopPropagation();
+      window.parent.postMessage(
+        { type: "galley:object-delete", id: object.id },
+        location.origin,
+      );
+    };
+    el.append(remove);
+    el.onpointerdown = (e) => {
+      if (
+        e.target === remove ||
+        (object.kind === "text" &&
+          e.target !== resize &&
+          e.target !== moveHandle)
+      )
+        return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.setPointerCapture(e.pointerId);
+      const startX = e.clientX,
+        startY = e.clientY,
+        rect = pv.wrap.getBoundingClientRect(),
+        box = [...object.box],
+        sizing = e.target === resize;
+      let next = [...box];
+      const move = (event) => {
+        const dx = (event.clientX - startX) / rect.width,
+          dy = (event.clientY - startY) / rect.height;
+        next = sizing
+          ? [
+              box[0],
+              box[1],
+              Math.max(0.03, Math.min(1 - box[0], box[2] + dx)),
+              Math.max(0.02, Math.min(1 - box[1], box[3] + dy)),
+            ]
+          : [
+              Math.max(0, Math.min(1 - box[2], box[0] + dx)),
+              Math.max(0, Math.min(1 - box[3], box[1] + dy)),
+              box[2],
+              box[3],
+            ];
+        el.style.left = next[0] * 100 + "%";
+        el.style.top = next[1] * 100 + "%";
+        el.style.width = next[2] * 100 + "%";
+        el.style.height = next[3] * 100 + "%";
+      };
+      const end = () => {
+        el.removeEventListener("pointermove", move);
+        el.removeEventListener("pointerup", end);
+        window.parent.postMessage(
+          { type: "galley:object-change", object: { ...object, box: next } },
+          location.origin,
+        );
+      };
+      el.addEventListener("pointermove", move);
+      el.addEventListener("pointerup", end);
+    };
+    pv.wrap.append(el);
+  }
+}
+window.addEventListener("message", async (event) => {
+  if (
+    !embedded ||
+    event.origin !== location.origin ||
+    event.source !== window.parent
+  )
+    return;
+  if (event.data?.type === "galley:latex-figures") {
+    document
+      .querySelectorAll(".latex-figure-handle")
+      .forEach((el) => el.remove());
+    for (const figure of event.data.figures) {
+      const g = figure.geometry,
+        pv = g ? pageViews.get(g.page) : null;
+      if (!pv) continue;
+      const el = document.createElement("div");
+      el.className = "latex-figure-handle";
+      el.style.cssText = `position:absolute;left:${(g.x / pv.baseWidth) * 100}%;top:${(g.y / pv.baseHeight) * 100}%;width:${Math.min((g.width / pv.baseWidth) * 100, 85)}%;min-width:120px;z-index:10;background:#e1f5ef;border:1px dashed #168078;padding:4px;cursor:grab;font:12px system-ui`;
+      el.textContent = "↕ Move figure ";
+      el.draggable = true;
+      el.ondragstart = (e) =>
+        e.dataTransfer.setData("text/galley-figure", figure.id);
+      const resize = document.createElement("input");
+      resize.type = "range";
+      resize.min = "10";
+      resize.max = "100";
+      resize.value = "85";
+      resize.title = "Figure width (% of line)";
+      resize.onchange = () =>
+        window.parent.postMessage(
+          {
+            type: "galley:latex-move",
+            id: figure.id,
+            width: Number(resize.value) / 100,
+          },
+          location.origin,
+        );
+      el.append(resize);
+      pv.wrap.append(el);
+    }
+  }
+  if (event.data?.type === "galley:layout") {
+    editableLayout = event.data.layout;
+    paintLayout();
+  }
+  if (event.data?.type === "galley:refresh-notes") {
+    await loadState();
+    await renderAllAnnotationOverlays();
+  }
+  if (event.data?.type === "galley:jump")
+    pageViews
+      .get(Number(event.data.page))
+      ?.wrap.scrollIntoView({ block: "start", behavior: "smooth" });
+});
 (async () => {
   await loadState();
   await renderPdf(false);

@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Galley Sample Research Note</title>
+  <title>Editing Technical Essays with Galley</title>
   <link rel="stylesheet" href="assets/editorial.css">
 </head>
 <body>
   <header class="article-hero">
     <div class="hero-inner">
       <div class="hero-kicker">Research Note</div>
-      <h1>Galley Sample Research Note</h1>
-      <p class="article-deck">A local-first proof sheet where human taste and coding agents collaborate without mangling prose or leaking review chrome into production.</p>
+      <h1>Editing Technical Essays with Galley</h1>
+      <p class="article-deck">A local-first proof sheet for reading your draft, marking what needs work, and handing precise edits to your coding agent.</p>
     </div>
   </header>
 
@@ -19,27 +19,27 @@
     <nav class="toc-rail" aria-label="Article sections">
       <div class="toc-title">Contents</div>
       <ul class="toc-list">
-        <li><a href="#why-galley">Why a Local Proof Sheet</a></li>
-        <li><a href="#workflow">The Four-Stage Loop</a></li>
-        <li><a href="#publishing">Baking Zero-Chrome Output</a></li>
+        <li><a href="#why-galley">Review the Essay in Place</a></li>
+        <li><a href="#workflow">Share Precise Edits with Your Agent</a></li>
+        <li><a href="#publishing">Build and Verify the Final Page</a></li>
       </ul>
     </nav>
 
     <main class="article-main">
-      <p>Writing a serious technical essay alongside a coding agent quickly hits a friction wall when every revision happens through raw diffs or pasted chat blocks. You want to read the piece at publication typography, point at an exact paragraph, mark what feels off, and keep every number tied to a receipt.</p>
+      <p>A serious technical essay needs a pass where you read it as a reader: does the argument hold up, where does the explanation drag, and which numbers need a receipt? Galley gives you that pass on the page as it will look when published. Point at an exact paragraph, mark what feels off, and hand those notes to your coding agent while the prose is still in view.</p>
 
-      <h2 id="why-galley">Why a Local Proof Sheet</h2>
+      <h2 id="why-galley">Review the Essay in Place</h2>
       <p>When you open this directory with <code>galley serve</code>, Galley injects a dev-only proof layer on the fly. Every paragraph receives a stable <code>¶N</code> anchor, text selections support color highlights, margin comments, and inline replacements, and clicking <strong>Edit Page</strong> unlocks full WYSIWYG editing for titles, headings, splits, merges, and new sections.</p>
 
-      <h2 id="workflow">The Four-Stage Loop</h2>
+      <h2 id="workflow">Share Precise Edits with Your Agent</h2>
       <figure class="stage-diagram" id="fig-1">
-        <div class="stage-diagram-label"><a class="ref-tag" href="#fig-1">Figure 1</a> Editorial Proof Loop</div>
-        <img src="assets/workflow.svg" alt="Four-stage Galley editorial workflow from Draft HTML through Review and Agent Sync to Bake and Verify">
-        <figcaption><strong>Figure 1:</strong> Every margin comment and free-form edit syncs atomically to structured JSON and Markdown files so any coding agent can read your exact instructions.</figcaption>
+        <div class="stage-diagram-label"><a class="ref-tag" href="#fig-1">Figure 1</a> From HTML Draft to Verified Page</div>
+        <img src="assets/workflow.svg" alt="Four stages in order: Draft HTML, Review, Agent Sync, then Bake and Verify.">
+        <figcaption><strong>Figure 1:</strong> Review the draft in place. Galley saves your comments and edits as JSON and Markdown for your agent. After revision, bake the page and verify it before publishing.</figcaption>
       </figure>
       <p>Because Galley writes both structured JSON and plain Markdown on every edit, you never lose work on reload and your agent never has to guess which sentence you meant. Reference a paragraph by its <code>¶N</code> number or let the agent read the entire feedback bundle directly.</p>
 
-      <h2 id="publishing">Baking Zero-Chrome Output</h2>
+      <h2 id="publishing">Build and Verify the Final Page</h2>
       <p>Before shipping to GitHub Pages or any static host, run <code>galley bake</code> to fold your free-form edits into clean HTML and Markdown, then run <code>galley verify</code> to catch private paths, missing assets, broken SVGs, duplicate sentences, or heading drift. Learn more at <a href="https://github.com/DeusExperiments/galley">DeusExperiments/galley</a>.</p>
     </main>
   </div>

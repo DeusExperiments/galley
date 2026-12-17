@@ -16,7 +16,10 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "scripts/setup-media.mjs",
+    "scripts/media-worker.py",
+    "requirements-figkit.txt"
   ],
   "engines": {
     "node": ">=20.0.0"
@@ -40,14 +43,24 @@
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test tests/*.test.mjs",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "setup:media": "node scripts/setup-media.mjs",
+    "postinstall": "node scripts/setup-media.mjs"
   },
   "dependencies": {
+    "katex": "^0.19.1",
     "linkedom": "^0.18.9",
-    "pdfjs-dist": "4.10.38"
+    "marked": "^15.0.12",
+    "parse5": "^7.3.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "4.10.38",
+    "turndown": "^7.2.5",
+    "turndown-plugin-gfm": "^1.0.2"
   },
   "devDependencies": {
+    "@types/katex": "^0.16.8",
     "@types/node": "^22.10.0",
+    "@types/turndown": "^5.0.6",
     "typescript": "^5.7.3"
   }
 }

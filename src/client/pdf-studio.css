@@ -9,7 +9,9 @@
   --accent-soft: #ecfdf5;
   --danger: #991b1b;
   --danger-soft: #fef2f2;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial,
+    sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -17,7 +19,8 @@
   box-sizing: border-box;
 }
 
-html, body {
+html,
+body {
   margin: 0;
   padding: 0;
   height: 100%;
@@ -114,7 +117,10 @@ html, body {
   background: var(--surface-alt);
   color: var(--ink);
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
 }
 
 .pdf-btn:hover {
@@ -308,7 +314,7 @@ html, body {
 .pdf-ann-layer {
   position: absolute;
   inset: 0;
-  z-index: 3;
+  z-index: 11;
   pointer-events: none;
 }
 
@@ -321,10 +327,18 @@ html, body {
   transition: outline 0.15s ease;
 }
 
-.pdf-hl-rect.color-yellow { background: rgba(250, 204, 21, 0.42); }
-.pdf-hl-rect.color-teal { background: rgba(45, 212, 191, 0.36); }
-.pdf-hl-rect.color-pink { background: rgba(244, 114, 182, 0.34); }
-.pdf-hl-rect.color-blue { background: rgba(96, 165, 250, 0.36); }
+.pdf-hl-rect.color-yellow {
+  background: rgba(250, 204, 21, 0.42);
+}
+.pdf-hl-rect.color-teal {
+  background: rgba(45, 212, 191, 0.36);
+}
+.pdf-hl-rect.color-pink {
+  background: rgba(244, 114, 182, 0.34);
+}
+.pdf-hl-rect.color-blue {
+  background: rgba(96, 165, 250, 0.36);
+}
 .pdf-hl-rect.kind-edit {
   background: rgba(16, 185, 129, 0.24);
   border-bottom: 2px dashed #0f766e;
@@ -442,11 +456,21 @@ html, body {
   cursor: pointer;
 }
 
-.pdf-swatch[data-color="yellow"] { background: #fde047; }
-.pdf-swatch[data-color="teal"] { background: #5eead4; }
-.pdf-swatch[data-color="pink"] { background: #f9a8d4; }
-.pdf-swatch[data-color="blue"] { background: #93c5fd; }
-.pdf-swatch.active { border-color: #111827; }
+.pdf-swatch[data-color="yellow"] {
+  background: #fde047;
+}
+.pdf-swatch[data-color="teal"] {
+  background: #5eead4;
+}
+.pdf-swatch[data-color="pink"] {
+  background: #f9a8d4;
+}
+.pdf-swatch[data-color="blue"] {
+  background: #93c5fd;
+}
+.pdf-swatch.active {
+  border-color: #111827;
+}
 
 .pdf-quote-box {
   font-size: 12px;
@@ -543,10 +567,18 @@ html, body {
   background: var(--bg);
 }
 
-.pdf-card.color-teal { border-left-color: #0f766e; }
-.pdf-card.color-pink { border-left-color: #db2777; }
-.pdf-card.color-blue { border-left-color: #2563eb; }
-.pdf-card.kind-edit { border-left-color: #059669; }
+.pdf-card.color-teal {
+  border-left-color: #0f766e;
+}
+.pdf-card.color-pink {
+  border-left-color: #db2777;
+}
+.pdf-card.color-blue {
+  border-left-color: #2563eb;
+}
+.pdf-card.kind-edit {
+  border-left-color: #059669;
+}
 
 .pdf-card-head {
   display: flex;
@@ -627,7 +659,9 @@ html, body {
   border-radius: 999px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.18s ease, transform 0.18s ease;
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s ease;
   z-index: 1500;
 }
 
@@ -643,4 +677,244 @@ html, body {
   .pdf-outline-rail {
     display: none;
   }
+}
+
+/* Keep the original proof tools usable inside the writing workspace. */
+.pdf-embedded .pdf-topbar {
+  height: auto;
+  min-height: 54px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+}
+.pdf-embedded .pdf-brand {
+  display: none;
+}
+.pdf-embedded .pdf-controls {
+  flex-wrap: wrap;
+}
+.pdf-embedded .pdf-workspace {
+  height: calc(100vh - 64px);
+}
+.pdf-embedded .pdf-outline-rail {
+  width: 140px;
+  min-width: 140px;
+}
+.pdf-embedded .galley-review {
+  width: min(100%, 780px);
+  flex-shrink: 0;
+}
+@media (max-width: 800px) {
+  .pdf-embedded .pdf-outline-rail {
+    display: none;
+  }
+  .pdf-embedded .pdf-viewer-scroll {
+    padding: 12px;
+  }
+  .pdf-embedded .pdf-controls {
+    gap: 4px;
+  }
+  .pdf-embedded .pdf-btn {
+    padding: 5px 7px;
+  }
+}
+
+.pdf-embedded {
+  display: flex;
+  flex-direction: column;
+}
+.pdf-embedded .pdf-workspace {
+  height: auto;
+  flex: 1;
+  min-height: 0;
+}
+.pdf-embedded.pdf-show-outline .pdf-outline-rail {
+  display: block;
+}
+
+.proof-inline-surface {
+  position: absolute;
+  z-index: 30;
+  box-sizing: border-box;
+  background: white;
+  color: #151b17;
+  outline: none;
+  border: 0;
+  box-shadow: none;
+  transition: background 0.15s;
+}
+.proof-inline-surface::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #6ba78a66;
+  border-radius: 2px;
+}
+.proof-inline-input {
+  padding: 0;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  line-height: 1.2;
+  outline: none;
+  min-width: 0;
+  cursor: text;
+}
+.proof-inline-controls,
+.proof-review-controls {
+  position: absolute;
+  left: calc(100% + 7px);
+  top: 0;
+  display: flex;
+  gap: 3px;
+  align-items: flex-start;
+  font: 11px/1.4 system-ui;
+  z-index: 2;
+}
+.proof-review-pair {
+  display: inline-flex;
+  gap: 2px;
+}
+.proof-inline-controls button,
+.proof-review button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 23px;
+  height: 23px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 50%;
+  padding: 0;
+  background: #f2f7f2;
+  color: #2e7956;
+  cursor: pointer;
+  font: 14px/1 system-ui;
+  transition:
+    background 0.15s,
+    transform 0.15s;
+}
+.proof-inline-controls button:last-child,
+.proof-review .reject {
+  color: #a4756c;
+  background: #faf5f3;
+}
+.proof-inline-controls button:hover,
+.proof-review button:hover {
+  background: #e2eee5;
+  transform: translateY(-1px);
+}
+.proof-inline-controls button:focus-visible,
+.proof-review button:focus-visible {
+  outline: 2px solid #7cae91;
+  outline-offset: 2px;
+}
+.proof-inline-controls button:disabled,
+.proof-review button:disabled {
+  opacity: 0.4;
+  cursor: wait;
+}
+.proof-inline-controls [role="status"],
+.proof-review-controls [role="status"] {
+  position: absolute;
+  right: 0;
+  top: 29px;
+  min-width: 180px;
+  max-width: 300px;
+  color: #64746b;
+  background: white;
+  white-space: normal;
+}
+.proof-inline-controls [role="status"]:empty,
+.proof-review-controls [role="status"]:empty {
+  display: none;
+}
+.proof-inline-surface.has-error::before {
+  background: #ad655c;
+}
+.proof-inline-surface.has-error [role="status"],
+.proof-review-controls [role="status"]:not(:empty) {
+  color: #963b2c;
+  border-left: 2px solid #bd8c82;
+  padding: 5px 8px;
+}
+.proof-review {
+  position: absolute;
+  z-index: 20;
+  background: white;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  box-sizing: border-box;
+  color: #1d2820;
+  line-height: 1.2;
+}
+.proof-review-diff {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 0;
+  font: inherit;
+}
+.proof-review ins {
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: #319265;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+.proof-review del {
+  background: transparent;
+  color: #a27870;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+.proof-inline-surface.dock-above .proof-inline-controls,
+.proof-review.dock-above .proof-review-controls {
+  left: auto;
+  right: 0;
+  top: -27px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .proof-inline-controls button,
+  .proof-review button {
+    transition: none;
+  }
+}
+
+.pdf-embedded .textLayer span {
+  cursor: text;
+}
+.pdf-edit-object .pdf-object-text {
+  white-space: pre-wrap;
+  line-height: 1.2;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  cursor: text;
+}
+
+.proof-review del {
+  margin-right: 0.16em;
+}
+.pdf-edit-object[data-kind="text"] {
+  border-color: transparent !important;
+}
+.pdf-edit-object > button {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s;
+  width: 23px;
+  height: 23px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #f3f7f2;
+  color: #4a725d;
+}
+.pdf-edit-object:hover > button,
+.pdf-edit-object:focus-within > button {
+  opacity: 1;
+  pointer-events: auto;
 }

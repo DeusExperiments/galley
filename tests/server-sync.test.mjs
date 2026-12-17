@@ -14,7 +14,9 @@ describe("galley loopback server & lossless sync", () => {
 
       try {
         // 1. HTML auto-injection leaves disk clean while injecting dev studio over HTTP
-        const htmlResp = await fetch(srv.url);
+        const shell = await (await fetch(srv.url)).text();
+        assert.match(shell, /__galley\/editor\.js/);
+        const htmlResp = await fetch(`${srv.url}__galley/legacy`);
         assert.equal(htmlResp.status, 200);
         const servedHtml = await htmlResp.text();
         assert.match(servedHtml, /\/__galley\/studio\.css/);
