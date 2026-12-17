@@ -91,7 +91,9 @@ describe("galley PDF studio & pure-TS SyncTeX", () => {
 
       const srv = await startServer({ articleDir: pdfPath, host: "127.0.0.1", port: 0, quiet: true });
       try {
-        const html = await (await fetch(srv.url)).text();
+        const shell = await (await fetch(srv.url)).text();
+        assert.match(shell, /__galley\/editor\.js/);
+        const html = await (await fetch(`${srv.url}__galley/proof`)).text();
         assert.match(html, /data-galley-pdf-studio="1"/);
         assert.match(html, /\/__galley\/pdf-studio\.js/);
 

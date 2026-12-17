@@ -4,3 +4,6 @@ dist/
 .DS_Store
 *.log
 coverage/
+output/playwright/
+.playwright-cli/
+.galley-tools/

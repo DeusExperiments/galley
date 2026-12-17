@@ -9,3 +9,4 @@ export * from "./server.js";
 export * from "./bake.js";
 export * from "./verify.js";
 export * from "./init.js";
+export * from "./editor.js";

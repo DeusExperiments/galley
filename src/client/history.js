@@ -373,7 +373,7 @@
       btn.textContent = "History";
       btn.addEventListener("click", openModal);
       headerMeta.appendChild(btn);
-    } else if (!document.querySelector("[data-galley-pdf-studio]")) {
+    } else if (!document.querySelector("[data-galley-pdf-studio], #history-open")) {
       const fab = document.createElement("button");
       fab.type = "button";
       fab.className = "galley-hist-fab";

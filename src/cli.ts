@@ -23,8 +23,8 @@ Usage:
   galley init <dir> [--title "..."] [--force]
       Scaffold a starter article with editorial theme, SVG figure, and claim ledger.
 
-  galley serve [dir|file.pdf|file.tex] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--tex <file.tex>] [--engine <cmd>] [--no-watch] [--no-inject]
-      Start the loopback review & WYSIWYG studio server (HTML, PDF, or live LaTeX + SyncTeX) with live JSON + Markdown sync.
+  galley serve [dir|file.md|file.html|file.pdf|file.tex] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--tex <file.tex>] [--engine <cmd>] [--no-watch] [--no-inject]
+      Start the local studio. Markdown opens the writing room; HTML includes a "Write with agent" link.
 
   galley bake [dir|file.tex] [--out dist] [--state-dir .galley] [--no-md] [--compile] [--engine <cmd>]
       Apply .galley/draft.json edits into clean zero-chrome static HTML (+ synced index.md) or clean patched LaTeX project.
