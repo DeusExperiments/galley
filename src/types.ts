@@ -1,11 +1,16 @@
 export interface Annotation {
   id: string;
+  resolved?: boolean;
   kind?: "highlight" | "edit" | "region";
   targetKind?: "html" | "pdf" | "latex";
   paraNum?: number | null;
   paraEnd?: number | null;
   page?: number | null;
   pageEnd?: number | null;
+  pdfVersion?: string;
+  repeated?: boolean;
+  prefix?: string;
+  suffix?: string;
   rects?: Array<[number, number, number, number]>;
   region?: [number, number, number, number];
   texFile?: string;
@@ -19,13 +24,34 @@ export interface Annotation {
   [key: string]: unknown;
 }
 
+export interface Proposal {
+  id: string;
+  title: string;
+  file: string;
+  original: string;
+  replacement: string;
+  annotationIds: string[];
+  noteHash: string;
+  documentId?: string;
+  approvalHash?: string;
+  page?: number;
+  status: "pending" | "approved" | "accepted" | "rejected" | "superseded";
+  previousId?: string;
+  version?: number;
+  summary?: string;
+  comments: string[];
+  createdAt: number;
+}
+
 export interface DraftMeta {
   title?: string;
   titleHtml?: string;
   originalTitle?: string;
+  originalTitleHtml?: string;
   subtitle?: string;
   subtitleHtml?: string;
   originalSubtitle?: string;
+  originalSubtitleHtml?: string;
   [key: string]: unknown;
 }
 
@@ -33,6 +59,7 @@ export interface HeadingEdit {
   text?: string;
   html?: string;
   originalText?: string;
+  originalHtml?: string;
   [key: string]: unknown;
 }
 
@@ -42,6 +69,7 @@ export interface AddedSection {
   html?: string;
   position?: "before" | "after";
   anchorKey?: string;
+  anchorText?: string;
   [key: string]: unknown;
 }
 
@@ -50,6 +78,7 @@ export interface BlockOp {
   deleted?: boolean;
   mergedInto?: string;
   originalText?: string;
+  originalHtml?: string;
   text?: string;
   paragraphs?: string[];
   paragraphsHtml?: string[];
@@ -60,6 +89,7 @@ export interface InsertedParagraph {
   id: string;
   position?: "before" | "after";
   anchorKey?: string;
+  anchorText?: string;
   text?: string;
   html?: string;
   [key: string]: unknown;
@@ -158,6 +188,8 @@ export interface HistoryRevision {
   trigger: HistoryTrigger;
   label?: string;
   restoredFrom?: string;
+  restoredFiles?: string[];
+  texInputs?: string[];
   summary: HistorySummary;
   files: Record<string, string>;
   pdfBlob?: string;

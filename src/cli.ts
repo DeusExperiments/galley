@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import { bakeArticle } from "./bake.js";
 import {
   captureRevision,
@@ -10,11 +10,12 @@ import {
   restoreRevision,
 } from "./history.js";
 import { initArticle } from "./init.js";
+import { decideProposal, submitProposal } from "./proposals.js";
 import { bakeLatex } from "./latex/bake.js";
 import { detectLatexEntry } from "./latex/compiler.js";
 import { verifyLatex } from "./latex/verify.js";
-import { startServer } from "./server.js";
-import { formatFeedbackBundle, resolveStatePaths } from "./state.js";
+import { resolveReviewProject, startServer } from "./server.js";
+import { findProposal, formatFeedbackBundle, setAnnotationResolved, withReviewWrite } from "./state.js";
 import { verifyArticle } from "./verify.js";
 
 const HELP = `galley — Local-first editorial proof studio for writing technical articles with coding agents
@@ -23,8 +24,10 @@ Usage:
   galley init <dir> [--title "..."] [--force]
       Scaffold a starter article with editorial theme, SVG figure, and claim ledger.
 
-  galley serve [dir|file.pdf|file.tex] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--tex <file.tex>] [--engine <cmd>] [--no-watch] [--no-inject]
+  galley serve [dir|file.pdf|file.tex] [--port 8766] [--host 127.0.0.1] [--state-dir .galley] [--pdf <file.pdf>] [--tex <file.tex>] [--engine <cmd>] [--no-watch] [--no-inject] [--agent <executable>]
       Start the loopback review & WYSIWYG studio server (HTML, PDF, or live LaTeX + SyncTeX) with live JSON + Markdown sync.
+      Use --adopt-review once to associate an unassigned review with its original document.
+      Optional: --agent runs a trusted revision program using JSON on stdin and stdout.
 
   galley bake [dir|file.tex] [--out dist] [--state-dir .galley] [--no-md] [--compile] [--engine <cmd>]
       Apply .galley/draft.json edits into clean zero-chrome static HTML (+ synced index.md) or clean patched LaTeX project.
@@ -32,11 +35,21 @@ Usage:
   galley verify [dir|file.tex] [--strict] [--json] [--forbid <marker>]
       Run pre-publish checks for HTML/MD articles or LaTeX projects (privacy leaks, assets, SVG/TeX diagnostics, claim ledger).
 
-  galley feedback [dir] [--state-dir .galley] [--out <file.md>]
-      Print or export an agent-ready Markdown bundle of annotations and draft edits.
+  galley feedback [dir|file.tex|file.pdf] [--all] [--state-dir .galley] [--out <file.md>]
+      Print open notes, draft edits and proposal feedback. Include closed items with --all.
 
-  galley history <list|save|diff|restore> [dir] [args...]
-      Inspect, save named milestones, diff, or non-destructively restore document versions.
+  galley propose <dir|file.tex|file.pdf> <proposal.json|-> [--state-dir .galley]
+      Submit a proposal or revise a previousId with a summary and edits. Use - to read JSON from stdin.
+
+  galley apply <dir|file.tex> <id> [--state-dir .galley] [--engine <cmd>]
+      Apply one approved proposal to source and resolve its linked notes.
+
+  galley resolve <dir|file.tex|file.pdf> <id> [--state-dir .galley]
+  galley reopen <dir|file.tex|file.pdf> <id> [--state-dir .galley]
+      Change the status of one annotation using the ID shown by feedback.
+
+  galley history <list|save|diff|restore> [dir|file.tex|file.pdf] [args...]
+      Inspect, save or diff versions. Open the HTML or LaTeX source to restore a version.
 `;
 
 interface ParsedArgs {
@@ -62,6 +75,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     "--pdf",
     "--tex",
     "--engine",
+    "--agent",
   ]);
 
   let i = 0;
@@ -138,6 +152,8 @@ export async function runCli(argv: string[]): Promise<number> {
       articleDir: dir,
       host,
       port,
+      agent: getFlag(parsed, "--agent"),
+      adoptReview: parsed.booleans.has("--adopt-review"),
       stateDir: getFlag(parsed, "--state-dir") ?? ".galley",
       injectStudio: !parsed.booleans.has("--no-inject"),
       watchExternal: !parsed.booleans.has("--no-watch"),
@@ -159,10 +175,15 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.cmd === "bake") {
     const dir = parsed.positionals[0] ?? ".";
     const texFlag = getFlag(parsed, "--tex");
-    const detectedLatex = texFlag ? { rootDir: resolve(dir), texEntry: texFlag } : detectLatexEntry(dir);
+    const detectedLatex = texFlag ? detectLatexEntry(resolve(dir, texFlag)) : detectLatexEntry(dir);
+    const onExcluded = (path: string) => {
+      console.warn(`Skipped possible Galley review file ${JSON.stringify(relative(detectedLatex?.rootDir ?? dir, path))}`);
+    };
+    if (texFlag && !detectedLatex) throw new Error("Choose an existing LaTeX entry file.");
     if (detectedLatex) {
       const out = getFlag(parsed, "--out") ?? resolve(detectedLatex.rootDir, "dist");
       const res = await bakeLatex({
+        onExcluded,
         sourceDir: detectedLatex.rootDir,
         texEntry: detectedLatex.texEntry,
         outDir: out,
@@ -176,6 +197,7 @@ export async function runCli(argv: string[]): Promise<number> {
     }
     const out = getFlag(parsed, "--out") ?? resolve(dir, "dist");
     const res = bakeArticle({
+      onExcluded,
       articleDir: dir,
       outDir: out,
       stateDir: getFlag(parsed, "--state-dir") ?? ".galley",
@@ -191,7 +213,8 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.cmd === "verify") {
     const dir = parsed.positionals[0] ?? ".";
     const texFlag = getFlag(parsed, "--tex");
-    const detectedLatex = texFlag ? { rootDir: resolve(dir), texEntry: texFlag } : detectLatexEntry(dir);
+    const detectedLatex = texFlag ? detectLatexEntry(resolve(dir, texFlag)) : detectLatexEntry(dir);
+    if (texFlag && !detectedLatex) throw new Error("Choose an existing LaTeX entry file.");
     const report = detectedLatex
       ? verifyLatex({
           projectDir: detectedLatex.rootDir,
@@ -218,10 +241,49 @@ export async function runCli(argv: string[]): Promise<number> {
     return report.ok ? 0 : 1;
   }
 
-  if (parsed.cmd === "feedback") {
-    const dir = resolve(parsed.positionals[0] ?? ".");
-    const paths = resolveStatePaths(dir, getFlag(parsed, "--state-dir") ?? ".galley");
-    const bundle = formatFeedbackBundle(paths);
+  const project = (articleDir = ".") => resolveReviewProject({
+    articleDir, stateDir: getFlag(parsed, "--state-dir"), texEngine: getFlag(parsed, "--engine"),
+    pdfFile: getFlag(parsed, "--pdf"), texFile: getFlag(parsed, "--tex"),
+  }, parsed.cmd === "history" && parsed.positionals[0] === "save");
+
+  if (parsed.cmd === "propose") {
+    const [dir, input] = parsed.positionals;
+    if (!input || parsed.positionals.length !== 2) throw new Error("Usage: galley propose <dir|file.tex|file.pdf> <proposal.json|->");
+    const data = JSON.parse(readFileSync(input === "-" ? 0 : input, "utf8"));
+    const { rootDir, paths, entry } = project(dir);
+    const proposal = await withReviewWrite(paths, () => submitProposal(rootDir, paths, data, entry));
+    console.log(`Submitted proposal ${proposal.id} for ${proposal.file}`);
+    return 0;
+  }
+
+  if (parsed.cmd === "apply") {
+    const [target, id] = parsed.positionals;
+    if (!id || parsed.positionals.length !== 2) throw new Error("Usage: galley apply <dir|file.tex> <id>");
+    const review = project(target);
+    await withReviewWrite(review.paths, async () => {
+      const proposal = findProposal(review.paths, id);
+      await decideProposal(review, proposal, "apply", undefined);
+      console.log(`Applied approved proposal ${id} to ${proposal.file}`);
+    });
+    return 0;
+  }
+
+  if (parsed.cmd === "feedback" || parsed.cmd === "resolve" || parsed.cmd === "reopen") {
+    const { paths } = project(parsed.positionals[0]);
+    if (parsed.cmd !== "feedback") {
+      const id = parsed.positionals[1];
+      if (!id || parsed.positionals.length !== 2) {
+        console.error(`Usage: galley ${parsed.cmd} <dir> <id> [--state-dir .galley]`);
+        return 2;
+      }
+      const resolved = parsed.cmd === "resolve";
+      if (!await withReviewWrite(paths, () => setAnnotationResolved(paths, id, resolved))) {
+        throw new Error(`Unknown annotation ID ${id} in ${paths.annotationsJson}`);
+      }
+      console.log(`${resolved ? "Resolved" : "Reopened"} ${id}`);
+      return 0;
+    }
+    const bundle = formatFeedbackBundle(paths, parsed.booleans.has("--all"));
     const outPath = getFlag(parsed, "--out");
     if (outPath) {
       writeFileSync(resolve(outPath), bundle, "utf8");
@@ -234,8 +296,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (parsed.cmd === "history") {
     const sub = parsed.positionals[0] ?? "list";
-    const dir = resolve(parsed.positionals[1] ?? ".");
-    const paths = resolveStatePaths(dir, getFlag(parsed, "--state-dir") ?? ".galley");
+    const { paths, rootDir: dir, entry } = project(parsed.positionals[1]);
 
     if (sub === "list") {
       const res = listRevisions(paths.stateDir, { namedOnly: parsed.booleans.has("--named") });
@@ -257,14 +318,15 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (sub === "save") {
       const label = getFlag(parsed, "--label");
-      const res = captureRevision({
+      const res = await withReviewWrite(paths, () => captureRevision({
         rootDir: dir,
         stateDir: paths.stateDir,
+        entry,
         author: "human",
         trigger: label ? "named" : "autosave",
         label,
         force: parsed.booleans.has("--force"),
-      });
+      }));
       console.log(`${res.created ? "Saved" : "Updated"} ${res.revision.id}${res.revision.label ? ` ("${res.revision.label}")` : ""}`);
       return 0;
     }
@@ -288,16 +350,17 @@ export async function runCli(argv: string[]): Promise<number> {
     if (sub === "restore") {
       const revId = parsed.positionals[2];
       if (!revId) {
-        console.error("Usage: galley history restore <dir> <revId> [--with-annotations] [--file <path>]");
+        console.error("Usage: galley history restore <dir|file.tex> <revId> [--with-annotations] [--file <path>]");
         return 2;
       }
-      const res = restoreRevision({
+      const res = await withReviewWrite(paths, () => restoreRevision({
         rootDir: dir,
         stateDir: paths.stateDir,
+        entry,
         revId,
         includeAnnotations: parsed.booleans.has("--with-annotations"),
         files: parsed.flags.get("--file"),
-      });
+      }));
       console.log(`Restored ${revId} -> new revision ${res.revision.id} (${res.restoredFiles.length} file(s))`);
       return 0;
     }
