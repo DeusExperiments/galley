@@ -1,14 +1,16 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { parseHTML } from "linkedom";
-import { inlineHtmlToMd, loadDraft, resolveStatePaths } from "./state.js";
+import { inlineHtmlToMd, loadDraft, projectFiles, resolveBakeState } from "./state.js";
 import type { BakeResult, DraftState } from "./types.js";
 
 export interface BakeOptions {
   articleDir: string;
   outDir: string;
+  sourceHtml?: string;
   stateDir?: string;
   writeMarkdown?: boolean;
+  onExcluded?: (path: string) => void;
 }
 
 function escapeHtml(text: string): string {
@@ -19,13 +21,37 @@ function escapeHtml(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-function findArticleRoot(document: Document): Element {
-  return (
-    document.querySelector(".article-main") ??
-    document.querySelector("article") ??
-    document.querySelector("main") ??
-    document.body
-  );
+export function articleElements(document: Document) {
+  const root = document.querySelector(".article-main") ?? document.querySelector("article") ??
+    document.querySelector("main") ?? document.querySelector("body") ?? document;
+  const hero = document.querySelector(".editorial-hero, .article-hero");
+  return {
+    root,
+    h1: root.querySelector("h1") ?? hero?.querySelector("h1") ?? document.querySelector("body > h1, h1:root"),
+    deck: root.querySelector(".article-deck") ?? hero?.querySelector(".article-deck"),
+  };
+}
+
+function* articleBlocks(root: Element | Document): Generator<Element> {
+  let paragraph: Element | undefined;
+  for (const node of Array.from(root.childNodes)) {
+    // Disclosures often contain inline text directly after the summary.
+    if (root.nodeName === "DETAILS" && (node.nodeType === 3 || /^(A|B|CODE|EM|I|SPAN|STRONG|BR)$/.test(node.nodeName))) {
+      paragraph ??= root.ownerDocument!.createElement("p");
+      paragraph.appendChild(node.cloneNode(true));
+      continue;
+    }
+    if (paragraph) yield paragraph;
+    paragraph = undefined;
+    if (node.nodeType !== 1) continue;
+    const child = node as Element;
+    if (child.matches("section:not(.scale-callout), div:not(.code-wrap), article, main, header, footer, details")) {
+      yield* articleBlocks(child);
+    } else {
+      yield child;
+    }
+  }
+  if (paragraph) yield paragraph;
 }
 
 function slugify(text: string): string {
@@ -35,41 +61,37 @@ function slugify(text: string): string {
     .replace(/^-+|-+$/g, "") || "section";
 }
 
-function copyStaticDirectory(srcDir: string, dstDir: string, skipNames: Set<string>): void {
+export function copyProjectFiles(srcDir: string, dstDir: string, files: ReturnType<typeof projectFiles>, outputFiles: Set<string>, copied?: Map<string, bigint>) {
+  // A leftover asset may still be published or silently satisfy a missing TeX input.
+  const plan = Array.from(files, file => ({ ...file, dest: join(dstDir, relative(srcDir, file.path)) }));
+  for (const file of plan) outputFiles.delete(file.dest);
+  if (outputFiles.size) {
+    throw new Error(`Unexpected file in output: ${outputFiles.values().next().value}. Use a fresh --out directory.`);
+  }
   mkdirSync(dstDir, { recursive: true });
-  for (const entry of readdirSync(srcDir)) {
-    if (skipNames.has(entry) || entry.startsWith(".")) continue;
-    const srcPath = join(srcDir, entry);
-    const dstPath = join(dstDir, entry);
-    if (resolve(srcPath) === resolve(dstDir)) continue;
-    const st = statSync(srcPath);
-    if (st.isDirectory()) {
-      copyStaticDirectory(srcPath, dstPath, skipNames);
-    } else {
-      cpSync(srcPath, dstPath);
-    }
+  for (const { path, dest, ctimeNs } of plan) {
+    mkdirSync(dirname(dest), { recursive: true });
+    copied?.set(dest, ctimeNs);
+    cpSync(path, dest);
   }
 }
 
 export function extractMarkdownFromDocument(document: Document): string {
   const lines: string[] = [];
-  const h1 = document.querySelector("h1");
+  const { root, h1, deck } = articleElements(document);
   if (h1?.textContent?.trim()) {
-    lines.push(`# ${h1.textContent.trim()}`, "");
+    lines.push(`# ${h1.textContent.replace(/\s+/g, " ").trim()}`, "");
   }
-  const deck = document.querySelector(".article-deck");
   if (deck?.textContent?.trim()) {
     lines.push(`> ${inlineHtmlToMd(deck.innerHTML)}`, "");
   }
 
-  const root = findArticleRoot(document);
-  for (const child of Array.from(root.children)) {
+  for (const child of articleBlocks(root)) {
+    if (child === deck) continue;
     const tag = child.tagName.toLowerCase();
-    if (tag === "h2") {
-      lines.push(`## ${child.textContent?.trim() ?? ""}`, "");
-    } else if (tag === "h3") {
-      lines.push(`### ${child.textContent?.trim() ?? ""}`, "");
-    } else if (tag === "p") {
+    if (tag === "h2" || tag === "h3") {
+      lines.push(`${tag === "h2" ? "##" : "###"} ${child.textContent?.replace(/\s+/g, " ").trim() ?? ""}`, "");
+    } else if (tag === "p" || tag === "summary") {
       const md = inlineHtmlToMd(child.innerHTML);
       if (md) lines.push(md, "");
     } else if (tag === "blockquote" || tag === "aside") {
@@ -113,7 +135,7 @@ export function bakeHtmlWithDraft(rawHtml: string, draft: DraftState): {
   applied: BakeResult["applied"];
 } {
   const { document } = parseHTML(rawHtml);
-  const root = findArticleRoot(document);
+  const { root, h1, deck } = articleElements(document);
   const applied: BakeResult["applied"] = {
     meta: false,
     headings: 0,
@@ -128,13 +150,49 @@ export function bakeHtmlWithDraft(rawHtml: string, draft: DraftState): {
     (p) => !p.closest(".widget-box") && !p.closest(".table-footnotes"),
   );
   const byKey = new Map<string, Element>();
-  origParas.forEach((p, idx) => {
-    byKey.set(`orig-${idx + 1}`, p);
+  origParas.forEach((p, idx) => byKey.set(`orig-${idx + 1}`, p));
+  const cleanText = (text?: string | null) => text?.replace(/\s+/g, " ").trim();
+  const matchesSource = (el: Element | null | undefined, text?: string, html?: string) => {
+    if (typeof html !== "string") return text === undefined || cleanText(el?.textContent) === cleanText(text);
+    if (!el) return false;
+    if (el.innerHTML === html) return true;
+    // Browser serialization and linkedom use different spellings for some HTML entities.
+    const saved = document.createElement("div");
+    saved.innerHTML = html;
+    return saved.innerHTML === el.innerHTML;
+  };
+  // Mirror the studio's temporary keys for headings with no author-provided ID.
+  Array.from(root.querySelectorAll("h2")).forEach((h, i) => {
+    const key = `galley-h2-${i + 1}`;
+    if (!h.id && !document.getElementById(key)) byKey.set(key, h);
   });
-
+  const refs = new Map(Object.entries(draft.blocks));
+  let pending = [...draft.sections, ...draft.inserts];
+  for (const item of pending) {
+    if (item.anchorType === "heading" && item.anchorKey && item.anchorText !== undefined &&
+        !matchesSource(byKey.get(item.anchorKey) ?? document.getElementById(item.anchorKey), item.anchorText)) {
+      throw new Error(`Draft heading ${item.anchorKey} changed. Review the draft before exporting.`);
+    }
+    if (item.anchorType === "orig" && item.anchorKey && item.anchorText !== undefined && !refs.has(item.anchorKey)) {
+      refs.set(item.anchorKey, { originalText: item.anchorText });
+    }
+  }
+  const targeted = new Set<Element>();
+  for (const [key, op] of refs) {
+    let target = byKey.get(key);
+    if (!matchesSource(target, op.originalText, op.originalHtml)) {
+      const matches = origParas.filter(p => matchesSource(p, op.originalText, op.originalHtml));
+      target = matches.length === 1 ? matches[0] : undefined;
+    }
+    if (!target || targeted.has(target)) throw new Error(`Draft paragraph ${key} changed or is ambiguous. Review the draft before exporting.`);
+    targeted.add(target);
+    byKey.set(key, target);
+  }
   // 1. Meta edits (title & subtitle)
   if (draft.meta.titleHtml || draft.meta.title) {
-    const h1 = document.querySelector("h1");
+    if (!matchesSource(h1, draft.meta.originalTitle, draft.meta.originalTitleHtml)) {
+      throw new Error("Draft title changed. Review the draft before exporting.");
+    }
     if (h1) {
       if (draft.meta.titleHtml) h1.innerHTML = draft.meta.titleHtml;
       else h1.textContent = String(draft.meta.title);
@@ -146,7 +204,9 @@ export function bakeHtmlWithDraft(rawHtml: string, draft: DraftState): {
     }
   }
   if (draft.meta.subtitleHtml || draft.meta.subtitle) {
-    const deck = document.querySelector(".article-deck");
+    if (!matchesSource(deck, draft.meta.originalSubtitle, draft.meta.originalSubtitleHtml)) {
+      throw new Error("Draft subtitle changed. Review the draft before exporting.");
+    }
     if (deck) {
       if (draft.meta.subtitleHtml) deck.innerHTML = draft.meta.subtitleHtml;
       else deck.textContent = String(draft.meta.subtitle);
@@ -156,50 +216,24 @@ export function bakeHtmlWithDraft(rawHtml: string, draft: DraftState): {
 
   // 2. Section heading edits
   for (const [hid, rec] of Object.entries(draft.headings)) {
-    const el = document.getElementById(hid);
-    if (!el || (!rec.html && !rec.text)) continue;
+    const el = document.getElementById(hid) ?? byKey.get(hid);
+    if (!el || el.tagName !== "H2" || !root.contains(el) ||
+        !matchesSource(el, rec.originalText, rec.originalHtml)) {
+      throw new Error(`Draft heading ${hid} changed. Review the draft before exporting.`);
+    }
+    if (!rec.html && !rec.text) continue;
     if (rec.html) el.innerHTML = rec.html;
     else el.textContent = String(rec.text);
     applied.headings += 1;
   }
 
-  // 3. Added sections
-  for (const sec of draft.sections) {
-    const anchor = sec.anchorKey ? byKey.get(sec.anchorKey) ?? document.getElementById(sec.anchorKey) : null;
-    if (!anchor || (!sec.html && !sec.text)) continue;
-    const h2 = document.createElement("h2");
-    h2.id = sec.id || slugify(sec.text ?? "");
-    if (sec.html) h2.innerHTML = sec.html;
-    else h2.textContent = String(sec.text);
-    if (sec.position === "before") {
-      anchor.parentNode?.insertBefore(h2, anchor);
-    } else {
-      anchor.parentNode?.insertBefore(h2, anchor.nextSibling);
-    }
-    applied.sections += 1;
-  }
-
-  // 4. Standalone inserted paragraphs
-  for (const ins of draft.inserts) {
-    const anchor = ins.anchorKey ? byKey.get(ins.anchorKey) ?? document.getElementById(ins.anchorKey) : null;
-    if (!anchor || (!ins.html && !ins.text)) continue;
-    const p = document.createElement("p");
-    if (ins.html) p.innerHTML = ins.html;
-    else p.textContent = String(ins.text);
-    if (ins.position === "before") {
-      anchor.parentNode?.insertBefore(p, anchor);
-    } else {
-      anchor.parentNode?.insertBefore(p, anchor.nextSibling);
-    }
-    applied.inserts += 1;
-  }
-
-  // 5. Block edits / splits / merges / deletes
+  // Keep deletion targets around until their dependent additions have been placed.
+  const discard: Element[] = [];
+  const splits = new Map<string, Element[]>();
   for (const [key, op] of Object.entries(draft.blocks)) {
-    const target = byKey.get(key);
-    if (!target) continue;
+    const target = byKey.get(key)!;
     if (op.deleted || op.mergedInto) {
-      target.remove();
+      discard.push(target);
       applied.blocks += 1;
       continue;
     }
@@ -214,6 +248,9 @@ export function bakeHtmlWithDraft(rawHtml: string, draft: DraftState): {
     const count = Math.max(paras.length, htmls?.length ?? 0);
     const parent = target.parentNode;
     if (!parent) continue;
+    const next = target.nextSibling;
+    const extras: Element[] = [];
+    splits.set(key, extras);
     for (let i = 0; i < count; i++) {
       const htmlContent = htmls && htmls[i] ? htmls[i] : escapeHtml(String(paras[i] ?? ""));
       if (i === 0) {
@@ -221,13 +258,56 @@ export function bakeHtmlWithDraft(rawHtml: string, draft: DraftState): {
       } else {
         const extra = document.createElement("p");
         extra.innerHTML = htmlContent;
-        parent.insertBefore(extra, target.nextSibling);
+        parent.insertBefore(extra, next);
+        extras.push(extra);
       }
     }
     applied.blocks += 1;
   }
 
-  // 6. Rebuild sticky TOC if present so edited/added h2s stay in sync
+  // Sections and inserts can anchor to one another, in either order.
+  const sections = new Set(draft.sections);
+  const tails = new Map<Element, Element>();
+  while (pending.length) {
+    const remaining = pending.filter(item => {
+      const section = sections.has(item);
+      const existing = section && document.getElementById(item.id);
+      if (existing) return !root.contains(existing) || existing.tagName !== "H2" || cleanText(existing.textContent) !== cleanText(item.text);
+      const key = item.anchorKey ?? "";
+      const anchor = item.anchorType === "orig-split"
+        ? splits.get(key)?.[Number(item.splitIndex ?? 0)]
+        : byKey.get(key) ?? (item.anchorType === "insert" || item.anchorType === "orig" ? null : document.getElementById(key));
+      if (!anchor || !root.contains(anchor) || !["H2", "P"].includes(anchor.tagName)) return true;
+
+      const el = document.createElement(section ? "h2" : "p");
+      if (section) el.id = item.id || slugify(item.text ?? "");
+      if (item.html) el.innerHTML = item.html;
+      else el.textContent = item.text ?? "";
+      byKey.set(item.id, el);
+      if (item.position === "before") {
+        anchor.parentNode!.insertBefore(el, anchor);
+      } else {
+        let tail = tails.get(anchor) ?? anchor;
+        if (item.anchorType === "heading") {
+          while (tail.nextElementSibling?.tagName === "FIGURE") tail = tail.nextElementSibling;
+        }
+        tail.parentNode!.insertBefore(el, tail.nextSibling);
+        tails.set(anchor, el);
+      }
+      if (item.text || item.html) applied[section ? "sections" : "inserts"]++;
+      else discard.push(el);
+      return false;
+    });
+    if (remaining.length === pending.length) {
+      const missing = remaining.find(item => item.text || item.html);
+      if (missing) throw new Error(`Missing or cyclic draft anchor for ${missing.id}. Review the draft before exporting.`);
+      break;
+    }
+    pending = remaining;
+  }
+  for (const node of discard) node.remove();
+
+  // Rebuild sticky TOC if present so edited/added h2s stay in sync
   const tocList = document.querySelector(".toc-list");
   if (tocList) {
     const h2s = Array.from(root.querySelectorAll("h2[id]"));
@@ -238,7 +318,7 @@ export function bakeHtmlWithDraft(rawHtml: string, draft: DraftState): {
     }
   }
 
-  // 7. Strip all studio / review chrome for a zero-overhead static export
+  // Strip all studio / review chrome for a zero-overhead static export
   const studioSelectors = [
     "[data-galley-injected]",
     'script[src*="/__galley/"]',
@@ -285,26 +365,26 @@ export function bakeArticle(opts: BakeOptions): BakeResult {
     throw new Error(`Missing index.html in ${sourceDir}`);
   }
 
-  const statePaths = resolveStatePaths(sourceDir, opts.stateDir ?? ".galley");
+  const statePaths = resolveBakeState(sourceDir, outDir, opts.stateDir);
   const draft = loadDraft(statePaths);
-  const rawHtml = readFileSync(indexHtmlPath, "utf8");
+  const rawHtml = opts.sourceHtml ?? readFileSync(indexHtmlPath, "utf8");
   const { html, markdown, applied } = bakeHtmlWithDraft(rawHtml, draft);
 
-  const skip = new Set([".galley", ".local", "node_modules", ".git"]);
-  if (outDir !== sourceDir) {
-    copyStaticDirectory(sourceDir, outDir, skip);
-  } else {
-    mkdirSync(outDir, { recursive: true });
+  if (opts.writeMarkdown === false && existsSync(join(outDir, "index.md"))) {
+    throw new Error("Output already contains index.md. Use a fresh --out directory with --no-md.");
   }
-
+  const skip = new Set([outDir, statePaths.baseDir, indexHtmlPath, join(sourceDir, "index.md")]);
+  // A root dist/ can be a site's asset bundle as well as Galley's default output.
+  if (existsSync(join(sourceDir, "dist", "index.html")) && !/["'](?:\.?\/)?dist\//.test(html)) {
+    skip.add(join(sourceDir, "dist"));
+  }
   const htmlPath = join(outDir, "index.html");
+  const mdPath = opts.writeMarkdown === false ? null : join(outDir, "index.md");
+  statePaths.outputFiles.delete(htmlPath);
+  if (mdPath) statePaths.outputFiles.delete(mdPath);
+  copyProjectFiles(sourceDir, outDir, projectFiles(sourceDir, skip, opts), statePaths.outputFiles);
   writeFileSync(htmlPath, html, "utf8");
-
-  let mdPath: string | null = null;
-  if (opts.writeMarkdown !== false) {
-    mdPath = join(outDir, "index.md");
-    writeFileSync(mdPath, markdown, "utf8");
-  }
+  if (mdPath) writeFileSync(mdPath, markdown, "utf8");
 
   return { sourceDir, outDir, htmlPath, mdPath, applied };
 }
