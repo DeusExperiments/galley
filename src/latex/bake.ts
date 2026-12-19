@@ -1,7 +1,8 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
-import { atomicWrite, loadDraft, resolveStatePaths } from "../state.js";
-import type { LatexBakeResult, TexPatch } from "../types.js";
+import { lstatSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { copyProjectFiles } from "../bake.js";
+import { latexFiles, loadDraft, resolveBakeState } from "../state.js";
+import type { LatexBakeResult } from "../types.js";
 import { applyTexWindowEdit, compileLatex, detectLatexEntry } from "./compiler.js";
 
 export interface BakeLatexOptions {
@@ -11,41 +12,16 @@ export interface BakeLatexOptions {
   stateDir?: string;
   compilePdf?: boolean;
   engine?: string;
+  onExcluded?: (path: string) => void;
 }
 
-const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".galley"]);
-const SKIP_BUILD_EXTS = new Set([
-  ".aux",
-  ".log",
-  ".out",
-  ".toc",
-  ".lof",
-  ".lot",
-  ".fls",
-  ".fdb_latexmk",
-  ".synctex",
-  ".gz",
-  ".nav",
-  ".snm",
-  ".vrb",
-]);
-
-function copyCleanLatexTree(srcDir: string, dstDir: string): void {
-  mkdirSync(dstDir, { recursive: true });
-  for (const entry of readdirSync(srcDir)) {
-    if (entry.startsWith(".") || SKIP_DIRS.has(entry)) continue;
-    const srcPath = join(srcDir, entry);
-    const dstPath = join(dstDir, entry);
-    if (resolve(srcPath) === resolve(dstDir)) continue;
-    const st = statSync(srcPath);
-    if (st.isDirectory()) {
-      copyCleanLatexTree(srcPath, dstPath);
-    } else if (st.isFile()) {
-      const ext = extname(entry).toLowerCase();
-      if (entry.endsWith(".synctex.gz") || SKIP_BUILD_EXTS.has(ext)) continue;
-      cpSync(srcPath, dstPath);
-    }
-  }
+export function copyCleanLatexTree(
+  srcDir: string, dstDir: string, stateDir: string, copied?: Map<string, bigint>, skipPdf?: string,
+  output?: { files: Set<string>; onExcluded?: (path: string) => void },
+): void {
+  const skip = skipPdf && resolve(srcDir, relative(dstDir, skipPdf));
+  const files = latexFiles(resolve(srcDir), resolve(stateDir), skip, resolve(dstDir), output?.onExcluded);
+  copyProjectFiles(srcDir, dstDir, files, output?.files ?? new Set(), copied);
 }
 
 export async function bakeLatex(opts: BakeLatexOptions): Promise<LatexBakeResult> {
@@ -57,44 +33,25 @@ export async function bakeLatex(opts: BakeLatexOptions): Promise<LatexBakeResult
   }
 
   const outDir = resolve(opts.outDir);
-  copyCleanLatexTree(detected.rootDir, outDir);
-
-  const statePaths = resolveStatePaths(detected.rootDir, opts.stateDir ?? ".galley");
-  const draft = loadDraft(statePaths);
-  const patches = Array.isArray(draft.texPatches) ? [...draft.texPatches] : [];
-
-  const byFile = new Map<string, TexPatch[]>();
-  for (const p of patches) {
-    const list = byFile.get(p.file) ?? [];
-    list.push(p);
-    byFile.set(p.file, list);
+  const statePaths = resolveBakeState(detected.rootDir, outDir, opts.stateDir, detected.texEntry);
+  const patches = loadDraft(statePaths).texPatches ?? [];
+  const pdf = join(outDir, detected.texEntry.replace(/\.tex$/i, ".pdf"));
+  const previous = lstatSync(pdf, { bigint: true, throwIfNoEntry: false });
+  if (patches.length && !opts.compilePdf && previous) {
+    throw new Error("Output contains a PDF from before these edits. Use --compile or a fresh --out directory.");
   }
-
-  let appliedPatches = 0;
-  for (const [relFile, list] of byFile.entries()) {
-    const ordered = [...list].sort((a, b) => b.startLine - a.startLine);
-    for (const patch of ordered) {
-      try {
-        applyTexWindowEdit(
-          outDir,
-          relFile,
-          patch.startLine,
-          patch.endLine,
-          patch.original,
-          patch.replacement,
-        );
-        appliedPatches += 1;
-      } catch {
-        const abs = resolve(outDir, relFile);
-        if (existsSync(abs) && patch.original) {
-          const cur = readFileSync(abs, "utf8");
-          if (cur.includes(patch.original)) {
-            atomicWrite(abs, cur.replace(patch.original, patch.replacement));
-            appliedPatches += 1;
-          }
-        }
-      }
+  if (opts.compilePdf) {
+    for (const ext of ["pdf", "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "synctex", "synctex.gz"]) {
+      statePaths.outputFiles.delete(pdf.slice(0, -3) + ext);
     }
+  }
+  const skipPdf = patches.length || opts.compilePdf ? pdf : undefined;
+  copyCleanLatexTree(detected.rootDir, outDir, statePaths.baseDir, undefined, skipPdf, {
+    files: statePaths.outputFiles, onExcluded: opts.onExcluded,
+  });
+  // Apply from the bottom up so earlier lines keep their original positions.
+  for (const p of patches.sort((a, b) => b.startLine - a.startLine)) {
+    applyTexWindowEdit(outDir, p.file, p.startLine, p.endLine, p.original, p.replacement);
   }
 
   let compiledPdfPath: string | null = null;
@@ -104,8 +61,12 @@ export async function bakeLatex(opts: BakeLatexOptions): Promise<LatexBakeResult
       texEntry: detected.texEntry,
       engine: opts.engine,
     });
-    if (!res.ok) {
+    if (res.engine === "none") throw new Error("No TeX engine installed. Cannot bake with --compile.");
+    if (!res.ok || !res.pdfPath) {
       throw new Error(`LaTeX compile failed during bake:\n${res.errorSummary}`);
+    }
+    if (previous && previous.ctimeNs === lstatSync(res.pdfPath, { bigint: true }).ctimeNs) {
+      throw new Error("LaTeX did not produce a fresh PDF. Use a fresh --out directory.");
     }
     compiledPdfPath = res.pdfPath;
   }
@@ -114,7 +75,7 @@ export async function bakeLatex(opts: BakeLatexOptions): Promise<LatexBakeResult
     sourceDir: detected.rootDir,
     outDir,
     texEntry: detected.texEntry,
-    appliedPatches,
+    appliedPatches: patches.length,
     compiledPdfPath,
   };
 }

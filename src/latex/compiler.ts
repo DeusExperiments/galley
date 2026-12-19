@@ -28,7 +28,7 @@ export interface TexSourceWindow {
 
 const ENGINE_ORDER = ["latexmk", "pdflatex", "xelatex", "lualatex", "tectonic"];
 
-export function detectLatexEntry(targetPath: string): DetectedLatexProject | null {
+export function detectLatexEntry(targetPath: string, explicit = false): DetectedLatexProject | null {
   const abs = resolve(targetPath);
   if (!existsSync(abs)) return null;
   const st = statSync(abs);
@@ -37,7 +37,7 @@ export function detectLatexEntry(targetPath: string): DetectedLatexProject | nul
     return { rootDir: dirname(abs), texEntry: basename(abs) };
   }
   if (!st.isDirectory()) return null;
-  if (existsSync(join(abs, "index.html"))) return null;
+  if (!explicit && existsSync(join(abs, "index.html"))) return null;
 
   const entries = readdirSync(abs)
     .filter((f) => extname(f).toLowerCase() === ".tex")
@@ -82,7 +82,7 @@ export function parseLatexLog(logText: string): LatexLogDiagnostics {
   const lines = logText.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (line.startsWith("! ")) {
+    if (line.startsWith("! ") || /^(?:[A-Za-z]:)?[^:\r\n]+:\d+:\s+\S/.test(line)) {
       const next = lines[i + 1]?.trim();
       errors.push(next && next.startsWith("l.") ? `${line} (${next})` : line);
       continue;
@@ -145,6 +145,7 @@ export async function compileLatex(opts: {
   const started = Date.now();
   const args = buildEngineArgs(engine, opts.texEntry);
 
+  const deadline = started + (opts.timeoutMs ?? 90_000);
   const runOnce = (): Promise<{ code: number; stdout: string; stderr: string }> =>
     new Promise((resolveRun) => {
       const proc = spawn(engine, args, { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] });
@@ -155,7 +156,7 @@ export async function compileLatex(opts: {
 
       const timer = setTimeout(() => {
         proc.kill("SIGKILL");
-      }, opts.timeoutMs ?? 90_000);
+      }, Math.max(1, deadline - Date.now()));
       timer.unref?.();
 
       proc.on("close", (code) => {
@@ -168,7 +169,14 @@ export async function compileLatex(opts: {
       });
     });
 
-  const res = await runOnce();
+  let res = await runOnce();
+  // Bare engines need a second pass for fresh labels and sometimes a third for pagination.
+  if (engine !== "latexmk" && engine !== "tectonic") {
+    for (let pass = 1; pass < 3 && res.code === 0 && Date.now() < deadline; pass++) {
+      if (!/Rerun to get |There were undefined references/i.test(res.stdout)) break;
+      res = await runOnce();
+    }
+  }
   const durationMs = Date.now() - started;
   const logText = existsSync(expectedLog) ? readFileSync(expectedLog, "utf8") : `${res.stdout}\n${res.stderr}`;
   const diag = parseLatexLog(logText);
@@ -250,8 +258,8 @@ export function applyTexWindowEdit(
     throw new Error(`Line range ${startLine}-${endLine} out of bounds (file has ${lines.length} lines)`);
   }
   const currentSlice = lines.slice(startLine - 1, endLine).join("\n");
-  if (original && currentSlice !== original.replace(/\r\n/g, "\n")) {
-    throw new Error("Source lines changed since editor opened; refresh and retry");
+  if (currentSlice !== original.replace(/\r\n/g, "\n")) {
+    throw new Error(`Source lines changed since editor opened at ${relPosix}:${startLine}. Refresh and retry.`);
   }
 
   const replLines = replacement.replace(/\r\n/g, "\n").split("\n");
