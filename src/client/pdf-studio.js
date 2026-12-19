@@ -22,13 +22,18 @@ const drawerTitle = document.getElementById("pdf-drawer-title");
 const drawerList = document.getElementById("pdf-drawer-list");
 const toastEl = document.getElementById("pdf-toast");
 
+const readingPosition = 0.3;
 let pdfDoc = null;
+let pageJump;
+let zoomTimer;
+let renderId = 0;
 let docInfo = { mode: "pdf", title: "PDF Proof", hasSyncTex: false, texEntry: null };
 let scale = 1.25;
 let boxMode = false;
 let annotations = [];
 let draftState = null;
-let pageViews = new Map();
+const pageViews = new Map();
+const nearby = new Set();
 let activePopup = null;
 let toastTimer = null;
 
@@ -551,6 +556,73 @@ async function openTexSourceEditor(texFile, texLine, x, y) {
   ta.focus();
 }
 
+let selectionFrame;
+let selectionDrag;
+
+function queueSelectionInGap(ev) {
+  if (ev.buttons !== 1 || !document.caretPositionFromPoint) return;
+  cancelAnimationFrame(selectionFrame);
+  if (boxMode || ev.shiftKey) return;
+  const { currentTarget: layer, target, clientX, clientY } = ev;
+  const drag = selectionDrag ??= {};
+  selectionFrame = requestAnimationFrame(() => adjustSelectionInGap(layer, drag, target, clientX, clientY));
+}
+
+function adjustSelectionInGap(layer, drag, target, clientX, clientY) {
+  const sel = window.getSelection();
+  if (!layer.isConnected || !sel) return;
+  const start = drag.start;
+  if (!layer.contains(start?.offsetNode ?? sel.anchorNode)) return;
+  const end = gapCaret(layer, drag, target, clientX, clientY);
+  if (start) {
+    const focus = end ?? document.caretPositionFromPoint(clientX, clientY);
+    if (focus && layer.contains(focus.offsetNode)) {
+      sel.setBaseAndExtent(start.offsetNode, start.offset, focus.offsetNode, focus.offset);
+    }
+  } else if (end) {
+    sel.extend(end.offsetNode, end.offset);
+  }
+}
+
+function gapCaret(layer, drag, target, clientX, clientY) {
+  if (target.matches("span")) {
+    const hit = target.getBoundingClientRect();
+    if (clientY >= hit.top && clientY <= hit.bottom && clientX >= hit.left && clientX <= hit.right) return;
+  }
+
+  // Keep the first gap's coordinates and offset for scrolling during this drag.
+  const bounds = layer.getBoundingClientRect();
+  if (drag.layer !== layer || drag.scale !== scale) {
+    drag.layer = layer;
+    drag.scale = scale;
+    drag.bounds = bounds;
+    drag.rects = Array.from(layer.querySelectorAll("span"), (span) => span.getBoundingClientRect());
+  }
+  const dxScroll = bounds.left - drag.bounds.left;
+  const dyScroll = bounds.top - drag.bounds.top;
+  const x = clientX - dxScroll;
+  const y = clientY - dyScroll;
+  let nearest;
+  let minY = Infinity;
+  let minX = Infinity;
+  for (const r of drag.rects) {
+    if (!r.width || !r.height) continue;
+    const dx = Math.max(r.left - x, x - r.right, 0);
+    const dy = Math.max(r.top - y, y - r.bottom, 0);
+    if (dy < minY || (dy === minY && dx < minX)) {
+      minY = dy;
+      minX = dx;
+      nearest = r;
+    }
+  }
+  if (!nearest) return;
+  const caret = document.caretPositionFromPoint(
+    Math.max(nearest.left + 1, Math.min(x, nearest.right - 1)) + dxScroll,
+    (nearest.top + nearest.bottom) / 2 + dyScroll,
+  );
+  if (caret && layer.contains(caret.offsetNode)) return caret;
+}
+
 function captureSelectionOnPage(pageNum) {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
@@ -703,9 +775,8 @@ function attachBoxDrawing(wrap, pageNum) {
   });
 }
 
-async function renderOutline() {
+function renderOutline(outline) {
   outlineList.innerHTML = "";
-  const outline = await pdfDoc.getOutline();
   if (!outline || !outline.length) {
     const li = document.createElement("li");
     li.style.cssText = "font-size:12px;color:#525866;padding:4px 8px;";
@@ -741,7 +812,7 @@ function renderPageChips(numPages) {
   for (let p = 1; p <= numPages; p++) {
     const chip = document.createElement("button");
     chip.type = "button";
-    chip.className = `pdf-page-chip${p === 1 ? " active" : ""}`;
+    chip.className = `pdf-page-chip${p === Number(curPageEl.textContent) ? " active" : ""}`;
     chip.dataset.page = String(p);
     chip.textContent = `p.${p}`;
     chip.addEventListener("click", () => scrollToPage(p));
@@ -751,91 +822,186 @@ function renderPageChips(numPages) {
 
 function scrollToPage(pageNum) {
   const pv = pageViews.get(pageNum);
-  if (pv) pv.wrap.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (!pv) return;
+  let top = viewerScroll.scrollTop + pv.wrap.getBoundingClientRect().top - viewerScroll.getBoundingClientRect().top;
+  const bottom = viewerScroll.scrollHeight - viewerScroll.clientHeight;
+  if (pageNum < pageViews.size && top >= bottom - 1) {
+    top -= viewerScroll.clientHeight * readingPosition;
+  }
+  // Several pages can share a scroll position, especially when the whole PDF fits.
+  top = Math.max(0, Math.min(top, bottom));
+  pageJump = { top, pageNum };
+  viewerScroll.scrollTo({ top, behavior: "smooth" });
+  if (Math.abs(viewerScroll.scrollTop - top) < 1) syncCurrentPageFromScroll();
 }
 
 function syncCurrentPageFromScroll() {
+  const previous = Number(curPageEl.textContent);
+  let best;
+  if (pageJump && Math.abs(viewerScroll.scrollTop - pageJump.top) < 1) {
+    best = pageJump.pageNum;
+  } else if (viewerScroll.scrollTop > 0 && viewerScroll.scrollTop + viewerScroll.clientHeight >= viewerScroll.scrollHeight - 1) {
+    best = pageViews.size;
+  } else {
+    best = pageAtReadingPosition(previous);
+  }
+  if (!best || previous === best) return;
+  curPageEl.textContent = String(best);
+  pageGrid.children[previous - 1]?.classList.remove("active");
+  pageGrid.children[best - 1]?.classList.add("active");
+}
+
+function pageAtReadingPosition(previous) {
   const scrollRect = viewerScroll.getBoundingClientRect();
-  const midY = scrollRect.top + scrollRect.height * 0.3;
+  const midY = scrollRect.top + scrollRect.height * readingPosition;
+  const current = pageViews.get(previous)?.wrap.getBoundingClientRect();
+  if (current && current.top <= midY && midY <= current.bottom) return previous;
   let best = 1;
   let bestDist = Infinity;
   for (const [p, pv] of pageViews.entries()) {
     const r = pv.wrap.getBoundingClientRect();
-    const d = Math.abs(r.top - midY);
-    if (d < bestDist) {
-      bestDist = d;
-      best = p;
-    }
+    const d = Math.max(r.top - midY, midY - r.bottom, 0);
+    if (d >= bestDist) break;
+    bestDist = d;
+    best = p;
+    if (d === 0) break;
   }
-  curPageEl.textContent = String(best);
-  pageGrid.querySelectorAll(".pdf-page-chip").forEach((c) => {
-    c.classList.toggle("active", Number(c.dataset.page) === best);
+  return best;
+}
+
+function renderText(view) {
+  // Keep text searchable even after the page bitmap is released.
+  return view.textReady ??= new pdfjsLib.TextLayer({
+    textContentSource: view.page.streamTextContent(),
+    container: view.textLayer,
+    viewport: view.page.getViewport({ scale }),
+  }).render().catch((err) => {
+    if (view.wrap.isConnected) showToast(`Text unavailable on page ${view.wrap.dataset.page}: ${err.message}`);
   });
 }
 
-async function renderPdf(preserveScroll = false) {
-  const prevScrollTop = viewerScroll.scrollTop;
-  const cacheBust = Date.now();
-  const loadingTask = pdfjsLib.getDocument(`/ __galley/document.pdf?t=${cacheBust}`.replace("/ ", "/"));
-  pdfDoc = await loadingTask.promise;
+async function paintPage(view) {
+  if (view.paintScale === scale) return;
+  view.task?.cancel();
+  view.paintScale = scale;
+  const viewport = view.page.getViewport({ scale });
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.floor(viewport.width * dpr);
+  canvas.height = Math.floor(viewport.height * dpr);
+  const task = view.page.render({
+    canvasContext: canvas.getContext("2d"),
+    viewport,
+    transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+  });
+  view.task = task;
+  try {
+    await task.promise;
+    if (view.task !== task) return;
+    view.task = null;
+    view.wrap.querySelector("canvas")?.remove();
+    view.wrap.prepend(canvas);
+  } catch (err) {
+    if (view.task !== task) return;
+    view.task = null;
+    view.paintScale = null;
+    showToast(`PDF rendering failed: ${err.message}`);
+  }
+}
 
-  totalPagesEl.textContent = String(pdfDoc.numPages);
+function releasePage(view) {
+  view.task?.cancel();
+  view.task = null;
+  view.paintScale = null;
+  view.wrap.querySelector("canvas")?.remove();
+}
+
+const pageObserver = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    const view = pageViews.get(Number(target.dataset.page));
+    if (view?.wrap !== target) continue;
+    if (isIntersecting) {
+      nearby.add(view);
+      renderText(view);
+      paintPage(view);
+    } else if (nearby.delete(view)) {
+      releasePage(view);
+    }
+  }
+}, { root: viewerScroll, rootMargin: "100% 0px" });
+
+function restorePosition(current, anchor) {
+  pageJump = null;
+  const next = pageViews.get(current)?.wrap.getBoundingClientRect();
+  if (viewerScroll.scrollTop && anchor?.height && next) {
+    const top = viewerScroll.getBoundingClientRect().top;
+    viewerScroll.scrollTop += next.top - top + (top - anchor.top) * next.height / anchor.height;
+  }
+  syncCurrentPageFromScroll();
+}
+
+function zoom(delta) {
+  const next = Math.min(2.5, Math.max(0.65, Number((scale + delta).toFixed(2))));
+  if (scale === next) return;
+  const current = Number(curPageEl.textContent);
+  const anchor = pageViews.get(current)?.wrap.getBoundingClientRect();
+  scale = next;
   zoomValEl.textContent = `${Math.round(scale * 100)}%`;
+  // Scale the existing bitmap and PDF.js text together until zooming settles.
+  pagesHost.style.setProperty("--scale-factor", String(scale));
+  restorePosition(current, anchor);
+  clearTimeout(zoomTimer);
+  zoomTimer = setTimeout(() => nearby.forEach(paintPage), 120);
+}
+
+async function renderPdf() {
+  const id = ++renderId;
+  const doc = await pdfjsLib.getDocument(`/__galley/document.pdf?t=${Date.now()}`).promise;
+  const pages = await Promise.all(Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1)));
+  const outline = await doc.getOutline();
+  if (id !== renderId) return doc.destroy();
+
+  const current = Number(curPageEl.textContent);
+  const anchor = pageViews.get(current)?.wrap.getBoundingClientRect();
+  pageObserver.disconnect();
+  nearby.forEach(releasePage);
+  nearby.clear();
+  pdfDoc?.destroy();
+  pdfDoc = doc;
+  totalPagesEl.textContent = String(doc.numPages);
+  pagesHost.style.setProperty("--scale-factor", String(scale));
   pagesHost.innerHTML = "";
   pageViews.clear();
 
-  renderPageChips(pdfDoc.numPages);
-  await renderOutline();
+  renderPageChips(doc.numPages);
+  renderOutline(outline);
 
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  for (let p = 1; p <= pdfDoc.numPages; p++) {
-    const page = await pdfDoc.getPage(p);
+  // Lay out every page in order before any asynchronous painting starts.
+  for (const [index, page] of pages.entries()) {
+    const p = index + 1;
     const baseVp = page.getViewport({ scale: 1 });
-    const vp = page.getViewport({ scale });
 
     const wrap = document.createElement("div");
     wrap.className = `pdf-page-wrap${boxMode ? " box-mode" : ""}`;
     wrap.dataset.page = String(p);
-    wrap.style.width = `${vp.width}px`;
-    wrap.style.height = `${vp.height}px`;
-    wrap.style.setProperty("--scale-factor", String(scale));
+    wrap.style.width = `calc(${baseVp.width}px * var(--scale-factor))`;
+    wrap.style.height = `calc(${baseVp.height}px * var(--scale-factor))`;
 
     const badge = document.createElement("div");
     badge.className = "pdf-page-badge";
     badge.textContent = `p.${p}`;
 
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.floor(vp.width * dpr);
-    canvas.height = Math.floor(vp.height * dpr);
-    canvas.style.width = `${vp.width}px`;
-    canvas.style.height = `${vp.height}px`;
-
     const textLayer = document.createElement("div");
     textLayer.className = "textLayer";
+    textLayer.addEventListener("mousemove", queueSelectionInGap);
 
     const annLayer = document.createElement("div");
     annLayer.className = "pdf-ann-layer";
 
     wrap.appendChild(badge);
-    wrap.appendChild(canvas);
     wrap.appendChild(textLayer);
     wrap.appendChild(annLayer);
     pagesHost.appendChild(wrap);
-
-    const ctx = canvas.getContext("2d");
-    await page.render({
-      canvasContext: ctx,
-      viewport: vp,
-      transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
-    }).promise;
-
-    const textContent = await page.getTextContent();
-    const tl = new pdfjsLib.TextLayer({
-      textContentSource: textContent,
-      container: textLayer,
-      viewport: vp,
-    });
-    await tl.render();
 
     wrap.addEventListener("contextmenu", async (ev) => {
       const selInfo = captureSelectionOnPage(p);
@@ -857,16 +1023,21 @@ async function renderPdf(preserveScroll = false) {
     attachBoxDrawing(wrap, p);
     pageViews.set(p, {
       wrap,
+      page,
       textLayer,
       annLayer,
       baseWidth: baseVp.width,
       baseHeight: baseVp.height,
     });
+    pageObserver.observe(wrap);
   }
 
-  if (preserveScroll) viewerScroll.scrollTop = prevScrollTop;
+  restorePosition(current, anchor);
+  for (const view of pageViews.values()) {
+    await renderText(view);
+    if (id !== renderId) return;
+  }
   await renderAllAnnotationOverlays();
-  syncCurrentPageFromScroll();
 }
 
 function connectLatexEvents() {
@@ -878,7 +1049,7 @@ function connectLatexEvents() {
       buildBanner.hidden = true;
       docInfo.hasSyncTex = Boolean(info.hasSyncTex);
       synctexPillEl.hidden = !docInfo.hasSyncTex;
-      await renderPdf(true);
+      await renderPdf();
       showToast(`Rebuilt PDF (${info.durationMs || 0} ms)`);
     } else {
       buildBanner.hidden = false;
@@ -896,14 +1067,8 @@ document.getElementById("pdf-next-page").addEventListener("click", () => {
   const cur = Number(curPageEl.textContent) || 1;
   if (pdfDoc && cur < pdfDoc.numPages) scrollToPage(cur + 1);
 });
-document.getElementById("pdf-zoom-in").addEventListener("click", () => {
-  scale = Math.min(2.5, Number((scale + 0.15).toFixed(2)));
-  renderPdf(true);
-});
-document.getElementById("pdf-zoom-out").addEventListener("click", () => {
-  scale = Math.max(0.65, Number((scale - 0.15).toFixed(2)));
-  renderPdf(true);
-});
+document.getElementById("pdf-zoom-in").addEventListener("click", () => zoom(0.15));
+document.getElementById("pdf-zoom-out").addEventListener("click", () => zoom(-0.15));
 boxToggleBtn.addEventListener("click", () => {
   boxMode = !boxMode;
   boxToggleBtn.classList.toggle("active", boxMode);
@@ -950,15 +1115,25 @@ rebuildBtn.addEventListener("click", async () => {
 });
 
 viewerScroll.addEventListener("scroll", syncCurrentPageFromScroll, { passive: true });
+viewerScroll.addEventListener("scrollend", () => { pageJump = null; });
 document.addEventListener("mousedown", (ev) => {
+  cancelAnimationFrame(selectionFrame);
+  selectionDrag = null;
   if (activePopup && !activePopup.contains(ev.target)) closePopup();
+  if (ev.button !== 0 || boxMode || ev.shiftKey || !document.caretPositionFromPoint) return;
+  const layer = ev.target.closest(".textLayer");
+  if (!layer) return;
+  // A native drag from whitespace can start at the end of the entire page.
+  selectionDrag = {};
+  selectionDrag.start = gapCaret(layer, selectionDrag, ev.target, ev.clientX, ev.clientY);
 });
+document.addEventListener("mouseup", () => { selectionDrag = null; });
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") closePopup();
 });
 
 (async () => {
   await loadState();
-  await renderPdf(false);
+  await renderPdf();
   connectLatexEvents();
 })();
