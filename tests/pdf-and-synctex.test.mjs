@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -66,6 +66,21 @@ function buildSyncTexFixture(rootDir) {
 }
 
 describe("galley PDF studio & pure-TS SyncTeX", () => {
+  it("honors explicit PDF mode in a directory with an HTML article", async t => {
+    const articleDir = mkdtempSync(join(tmpdir(), "galley-mixed-"));
+    t.after(() => rmSync(articleDir, { recursive: true, force: true }));
+    writeFileSync(join(articleDir, "index.html"), "<main>Blog</main>");
+    const pdf = buildMinimalPdf("Paper");
+    writeFileSync(join(articleDir, "paper.pdf"), pdf);
+    const server = await startServer({ articleDir, mode: "pdf", port: 0, quiet: true });
+    try {
+      const response = await fetch(server.url + "__galley/document.pdf");
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), pdf);
+    } finally {
+      await server.close();
+    }
+  });
+
   it("serves standalone PDF with Range support, SyncTeX inverse/forward, and p.N + texFile:line Markdown sync", async () => {
     const dir = mkdtempSync(join(tmpdir(), "galley-pdf-"));
     try {
@@ -98,6 +113,11 @@ describe("galley PDF studio & pure-TS SyncTeX", () => {
         const info = await (await fetch(`${srv.url}api/pdf/info`)).json();
         assert.equal(info.mode, "pdf");
         assert.equal(info.hasSyncTex, true);
+        const version = async () => (await (await fetch(srv.url + "api/pdf/info")).json()).pdfVersion;
+        utimesSync(pdfPath, 1, 1);
+        assert.equal(await version(), info.pdfVersion);
+        writeFileSync(pdfPath, buildMinimalPdf("Updated proof"));
+        assert.notEqual(await version(), info.pdfVersion);
 
         const pdfjs = await fetch(`${srv.url}__galley/pdfjs/pdf.min.mjs`);
         assert.equal(pdfjs.status, 200);
