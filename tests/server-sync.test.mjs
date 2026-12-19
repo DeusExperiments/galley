@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -110,5 +110,39 @@ describe("galley loopback server & lossless sync", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("preserves status across stale saves and refuses to overwrite damaged files", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "galley-sync-"));
+    initArticle({ targetDir: dir });
+    const srv = await startServer({ articleDir: dir, port: 0, enableHistory: false, quiet: true });
+    t.after(async () => {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const request = (file, method, data) => fetch(`${srv.url}api/${file}`, {
+      method, headers: { "Content-Type": "application/json", Origin: new URL(srv.url).origin },
+      body: JSON.stringify(data),
+    });
+    const patch = (id, resolved) => request("annotations", "PATCH", { id, resolved });
+    const note = { id: "first", note: "Check this" };
+    const preflight = await request("annotations", "OPTIONS");
+    assert.match(preflight.headers.get("Access-Control-Allow-Methods"), /PATCH/);
+    assert.equal((await patch(note.id, "yes")).status, 400);
+    assert.equal((await patch(note.id, true)).status, 404);
+    assert.equal((await request("annotations", "PUT", [note])).status, 200);
+    assert.equal((await patch(note.id, true)).status, 200);
+    const saved = await (await request("annotations", "PUT", [note])).json();
+    assert.deepEqual(saved.annotations, [{ ...note, resolved: true }]);
+    assert.equal((await patch(note.id, false)).status, 200);
+    const merged = await (await request("annotations", "POST", saved)).json();
+    assert.deepEqual(merged.annotations, [{ ...note, resolved: false }]);
+    assert.equal((await request("annotations", "PUT", [{}])).status, 400);
+
+    const json = join(dir, ".galley", "annotations.json");
+    writeFileSync(json, "broken");
+    assert.equal((await patch(note.id, true)).status, 500);
+    assert.equal((await request("annotations", "PUT", [note])).status, 500);
+    assert.equal(readFileSync(json, "utf8"), "broken");
   });
 });

@@ -250,20 +250,24 @@
       return null;
     }
 
-    async function pushToSync(method) {
+    async function pushToSync(method, change) {
       if (!syncEndpoint) return;
       try {
         const resp = await fetch(syncEndpoint, {
           method: method || "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ annotations }),
+          body: JSON.stringify(change || { annotations }),
         });
-        if (resp.ok) {
-          syncReady = true;
-          updateCounts();
+        if (!resp.ok) throw new Error(await resp.text());
+        const saved = new Map((await resp.json()).annotations.map(a => [a.id, a.resolved]));
+        syncReady = true;
+        for (const ann of annotations) {
+          if (saved.has(ann.id)) setResolved(ann, saved.get(ann.id));
         }
+        cacheAnnotations();
       } catch (_) {
         syncReady = false;
+        showToast("Could not save annotations. Reload and try again.");
         updateCounts();
       }
     }
@@ -364,6 +368,7 @@
       annotations.forEach((item) => {
         if (item && item.id) {
           if (!byId.has(item.id)) localHadExtras = true;
+          else setResolved(item, byId.get(item.id).resolved);
           byId.set(item.id, item);
         }
       });
@@ -793,7 +798,7 @@
       }
     }
 
-    function saveAnnotations() {
+    function cacheAnnotations() {
       try {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(annotations));
       } catch (_) {
@@ -801,9 +806,11 @@
       }
       updateCounts();
       renderDrawerList();
-      if (syncEndpoint) {
-        pushToSync("PUT");
-      }
+    }
+
+    function saveAnnotations() {
+      cacheAnnotations();
+      if (syncEndpoint) pushToSync("PUT");
     }
 
     function isIgnoredTextNode(node) {
@@ -1264,8 +1271,20 @@
       });
     }
 
+    function setResolved(ann, resolved) {
+      if (ann.resolved === resolved) return;
+      ann.resolved = resolved;
+      if (resolved) {
+        if (activeInlineEdit?.span.dataset.annId === ann.id) cancelActiveInlineEdit();
+        unwrapMarks(ann.id);
+      } else {
+        restoreAnnotation(ann);
+      }
+    }
+
     function restoreAnnotation(ann) {
       if (!ann || !ann.id) return false;
+      if (ann.resolved) return true;
       if (main.querySelector('[data-ann-id="' + ann.id + '"]')) return true;
 
       const norm = (s) => (s || "").replace(/\s+/g, " ").trim();
@@ -1375,6 +1394,7 @@
         } else {
           lines.push("- " + tag + ' > "' + (a.quote || "").replace(/"/g, "'") + '"');
         }
+        lines.push("  - ID: `" + a.id + "` · " + (a.resolved ? "Resolved" : "Open"));
         if (a.note) {
           lines.push("  - Comment: " + a.note.replace(/\n+/g, " "));
         }
@@ -4186,11 +4206,11 @@
     });
 
     function updateCounts() {
-      const n = annotations.length;
+      const n = annotations.filter(a => !a.resolved).length;
       headerBtn.textContent = "Notes (" + n + ")" + (syncReady ? " · Synced" : "");
       fab.textContent = "\u270E Notes (" + n + ")";
       const titleEl = drawer.querySelector(".ann-drawer-title");
-      if (titleEl) titleEl.textContent = "Annotations (" + n + ")" + (syncReady ? " · Live Disk Sync" : "");
+      if (titleEl) titleEl.textContent = "Annotations (" + n + " open)" + (syncReady ? " · Live Disk Sync" : "");
     }
 
     function jumpToAnnotation(annId) {
@@ -4303,8 +4323,9 @@
         const isAnchored = Boolean(main.querySelector('[data-ann-id="' + ann.id + '"]'));
         card.innerHTML = `
           <div class="ann-card-top">
-            <div><span class="ann-para-badge">${paraLabel}</span> ${isEdit ? '<span class="ann-kind-pill">Edit</span>' : ""}${!isAnchored ? ' <span class="ann-orphan-pill" title="Underlying original text was replaced or deleted in Free-Edit draft">Replaced in draft</span>' : ""}</div>
+            <div><span class="ann-para-badge">${paraLabel}</span> ${isEdit ? '<span class="ann-kind-pill">Edit</span>' : ""}${ann.resolved ? ' <span class="ann-kind-pill">Resolved</span>' : !isAnchored ? ' <span class="ann-orphan-pill" title="Underlying original text was replaced or deleted in Free-Edit draft">Replaced in draft</span>' : ""}</div>
             <div class="ann-card-actions">
+              <button type="button" class="ann-btn resolve-card-btn">${ann.resolved ? "Reopen" : "Resolve"}</button>
               ${isAnchored ? '<button type="button" class="ann-btn jump-btn">Jump</button>' : ""}
               ${isAnchored || !isEdit ? '<button type="button" class="ann-btn edit-card-btn">' + (isEdit ? "Re-edit" : "Edit") + "</button>" : ""}
               <button type="button" class="ann-btn danger del-card-btn">${isEdit ? "Remove" : "Delete"}</button>
@@ -4332,6 +4353,19 @@
           }
         }
 
+        const resolveBtn = card.querySelector(".resolve-card-btn");
+        resolveBtn.addEventListener("click", async () => {
+          const resolved = !ann.resolved;
+          resolveBtn.disabled = true;
+          await initialSync;
+          if (syncEndpoint) {
+            await pushToSync("PATCH", { id: ann.id, resolved });
+          } else {
+            setResolved(ann, resolved);
+            cacheAnnotations();
+          }
+          resolveBtn.disabled = false;
+        });
         const jumpBtn = card.querySelector(".jump-btn");
         if (jumpBtn) jumpBtn.addEventListener("click", () => jumpToAnnotation(ann.id));
         const editCardBtn = card.querySelector(".edit-card-btn");
@@ -4654,7 +4688,7 @@
     } catch (_) {}
     updateCounts();
     renderDrawerList();
-    initDiskSync();
+    const initialSync = initDiskSync();
   }
 
   function initCopyButtons() {
