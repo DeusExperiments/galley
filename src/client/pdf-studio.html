@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/__galley/pdfjs/pdf_viewer.css">
   <link rel="stylesheet" href="/__galley/history.css">
   <link rel="stylesheet" href="/__galley/pdf-studio.css">
+  <link rel="stylesheet" href="/__galley/proposals.css">
 </head>
 <body data-galley-pdf-studio="1">
   <header class="pdf-topbar">
@@ -28,7 +29,7 @@
       <button type="button" class="pdf-btn" id="pdf-box-toggle" title="Draw box annotation on figures or equations (or hold Shift + drag)">Box</button>
       <button type="button" class="pdf-btn" id="pdf-rebuild-btn" hidden>Rebuild</button>
       <button type="button" class="pdf-btn" id="pdf-history-btn">History</button>
-      <button type="button" class="pdf-btn primary" id="pdf-notes-btn">Notes (0) · Synced</button>
+      <button type="button" class="pdf-btn primary" id="pdf-notes-btn" disabled>Notes</button>
     </div>
   </header>
 
@@ -53,7 +54,7 @@
 
   <aside class="pdf-drawer" id="pdf-drawer" aria-label="Annotations drawer">
     <div class="pdf-drawer-head">
-      <div class="pdf-drawer-title" id="pdf-drawer-title">Annotations (0) · Live Disk Sync</div>
+      <div class="pdf-drawer-title" id="pdf-drawer-title">Annotations</div>
       <button type="button" class="pdf-btn" id="pdf-drawer-close">Close</button>
     </div>
     <div class="pdf-drawer-bar">
@@ -64,9 +65,10 @@
     <div class="pdf-drawer-list" id="pdf-drawer-list"></div>
   </aside>
 
-  <div class="pdf-toast" id="pdf-toast"></div>
+  <div class="pdf-toast" id="pdf-toast" role="status"></div>
 
   <script src="/__galley/history.js" defer></script>
-  <script type="module" src="/__galley/pdf-studio.js"></script>
+  <script src="/__galley/proposals.js" defer></script>
+  <script type="module" src="/__galley/pdf-studio.js" data-galley-project="{{projectId}}"></script>
 </body>
 </html>
