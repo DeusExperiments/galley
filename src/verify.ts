@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { dirname, extname, join, relative, resolve } from "node:path";
 import { parseHTML } from "linkedom";
+import { articleElements } from "./bake.js";
+import { findPrivateReview, inlineHtmlToMd } from "./state.js";
 import type { ClaimLedger, VerifyCheckResult, VerifyReport } from "./types.js";
 
 export interface VerifyOptions {
@@ -41,12 +43,14 @@ function walkFiles(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-function checkNoPrivateLeaks(articleDir: string, extraMarkers: string[]): VerifyCheckResult {
+export function checkNoPrivateLeaks(dir: string, files: string[], extraMarkers: string[], extensions = TEXT_EXTENSIONS): VerifyCheckResult {
   const markers = [...DEFAULT_PRIVATE_MARKERS, ...extraMarkers];
   const errors: string[] = [];
+  const review = findPrivateReview(dir);
+  if (review) errors.push(`Private review data found in ${review}`);
   let checked = 0;
-  for (const file of walkFiles(articleDir)) {
-    if (!TEXT_EXTENSIONS.has(extname(file).toLowerCase())) continue;
+  for (const file of files) {
+    if (!extensions.has(extname(file).toLowerCase())) continue;
     checked += 1;
     const text = readFileSync(file, "utf8");
     const lower = text.toLowerCase();
@@ -65,7 +69,7 @@ function checkNoPrivateLeaks(articleDir: string, extraMarkers: string[]): Verify
   };
 }
 
-function checkHtmlAssetsAndStudioClean(articleDir: string, html: string): VerifyCheckResult {
+function checkHtmlAssetsAndStudioClean(articleDir: string, html: string, page = "index.html"): VerifyCheckResult {
   const { document } = parseHTML(html);
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -79,6 +83,7 @@ function checkHtmlAssetsAndStudioClean(articleDir: string, html: string): Verify
       trimmed.startsWith("#") ||
       trimmed.startsWith("http://") ||
       trimmed.startsWith("https://") ||
+      trimmed.startsWith("//") ||
       trimmed.startsWith("mailto:") ||
       trimmed.startsWith("data:")
     ) {
@@ -89,15 +94,22 @@ function checkHtmlAssetsAndStudioClean(articleDir: string, html: string): Verify
       return;
     }
     const clean = trimmed.split("?", 1)[0].split("#", 1)[0];
-    const resolved = resolve(articleDir, clean.replace(/^\/+/, ""));
+    const resolved = resolve(articleDir, clean.startsWith("/") ? "." : dirname(page), clean.replace(/^\/+/, ""));
     checkedRefs += 1;
     if (!existsSync(resolved) || statSync(resolved).size === 0) {
-      errors.push(`Missing or empty local asset ${JSON.stringify(trimmed)} referenced by ${context}`);
+      errors.push(`Missing or empty local asset ${JSON.stringify(trimmed)} referenced by ${context} in ${page}`);
     }
   };
 
   for (const img of Array.from(document.querySelectorAll("img"))) {
     checkRef(img.getAttribute("src"), "<img>");
+  }
+  for (const image of Array.from(document.querySelectorAll("img[srcset], picture source[srcset]"))) {
+    // Commas inside URLs (including data: URLs) are part of the candidate.
+    const srcset = image.getAttribute("srcset") ?? "";
+    for (const match of srcset.matchAll(/(?:^|,)\s*(\S+?)(?:\s+[^,]*|(?=,(?:\s|$)|$))/g)) {
+      checkRef(match[1], "srcset");
+    }
   }
   for (const link of Array.from(document.querySelectorAll('link[rel="stylesheet"], link[rel="icon"]'))) {
     checkRef(link.getAttribute("href"), "<link>");
@@ -107,7 +119,7 @@ function checkHtmlAssetsAndStudioClean(articleDir: string, html: string): Verify
   }
 
   if (document.querySelector(".ann-drawer, .para-num, [data-galley-injected]")) {
-    errors.push("Leftover Galley studio DOM elements found in index.html");
+    errors.push(`Leftover Galley studio DOM elements found in ${page}`);
   }
 
   return {
@@ -119,8 +131,8 @@ function checkHtmlAssetsAndStudioClean(articleDir: string, html: string): Verify
   };
 }
 
-function checkSvgs(articleDir: string): VerifyCheckResult {
-  const svgs = walkFiles(articleDir).filter((f) => extname(f).toLowerCase() === ".svg");
+function checkSvgs(files: string[]): VerifyCheckResult {
+  const svgs = files.filter((f) => extname(f).toLowerCase() === ".svg");
   const errors: string[] = [];
   const warnings: string[] = [];
 
@@ -193,27 +205,33 @@ function findDuplicateSentences(blocks: string[]): string[] {
 function extractHtmlStructure(html: string): {
   headings: string[];
   prose: string[];
+  paragraphs: string[];
   extUrls: Set<string>;
 } {
   const { document } = parseHTML(html);
+  const { root, h1, deck } = articleElements(document);
   const headings: string[] = [];
   const prose: string[] = [];
+  const paragraphs: string[] = [];
   const extUrls = new Set<string>();
 
   for (const a of Array.from(document.querySelectorAll("a[href]"))) {
+    if (!root.contains(a) && !deck?.contains(a)) continue;
     const href = a.getAttribute("href") ?? "";
     if (/^https?:\/\//i.test(href)) extUrls.add(href);
   }
-  for (const h of Array.from(document.querySelectorAll("h1, h2, h3"))) {
+  if (h1?.textContent?.trim()) headings.push(h1.textContent.replace(/\s+/g, " ").trim());
+  for (const h of Array.from(root.querySelectorAll("h2, h3"))) {
     const t = h.textContent?.replace(/\s+/g, " ").trim();
     if (t) headings.push(t);
   }
-  for (const el of Array.from(document.querySelectorAll("p, li, figcaption, aside"))) {
-    if (el.closest("pre, table, nav")) continue;
+  for (const el of Array.from(root.querySelectorAll("p, summary, li, figcaption, aside"))) {
+    if (el.closest("pre, table, nav, .widget-box, .table-footnotes")) continue;
     const t = el.textContent?.replace(/\s+/g, " ").trim();
     if (t) prose.push(t);
+    if (t && el.matches("p, summary")) paragraphs.push(inlineHtmlToMd(el.innerHTML));
   }
-  return { headings, prose, extUrls };
+  return { headings, prose, paragraphs, extUrls };
 }
 
 function extractMarkdownStructure(md: string): {
@@ -252,7 +270,7 @@ function extractMarkdownStructure(md: string): {
   return { headings, prose, extUrls };
 }
 
-function checkDuplicatesAndParity(articleDir: string, html: string): VerifyCheckResult {
+function checkDuplicatesAndParity(html: string, markdown?: string): VerifyCheckResult {
   const errors: string[] = [];
   const warnings: string[] = [];
 
@@ -261,8 +279,7 @@ function checkDuplicatesAndParity(articleDir: string, html: string): VerifyCheck
     errors.push(`Duplicate sentence in index.html: ${JSON.stringify(dup)}`);
   }
 
-  const mdPath = join(articleDir, "index.md");
-  if (!existsSync(mdPath)) {
+  if (markdown === undefined) {
     warnings.push("No index.md present; skipped Markdown↔HTML parity check.");
     return {
       name: "duplication-and-parity",
@@ -273,7 +290,14 @@ function checkDuplicatesAndParity(articleDir: string, html: string): VerifyCheck
     };
   }
 
-  const mdStruct = extractMarkdownStructure(readFileSync(mdPath, "utf8"));
+  if (htmlStruct.prose.length && !markdown.trim()) errors.push("index.md is empty but index.html contains prose.");
+  const normalized = ` ${markdown.replace(/\s+/g, " ")} `;
+  for (const paragraph of htmlStruct.paragraphs) {
+    if (paragraph && !normalized.includes(` ${paragraph.replace(/\s+/g, " ")} `)) {
+      errors.push(`Missing or changed paragraph in index.md: ${JSON.stringify(paragraph.slice(0, 100))}`);
+    }
+  }
+  const mdStruct = extractMarkdownStructure(markdown);
   for (const dup of findDuplicateSentences(mdStruct.prose)) {
     errors.push(`Duplicate sentence in index.md: ${JSON.stringify(dup)}`);
   }
@@ -301,7 +325,7 @@ function checkDuplicatesAndParity(articleDir: string, html: string): VerifyCheck
   };
 }
 
-function checkClaimLedger(articleDir: string): VerifyCheckResult {
+export function checkClaimLedger(articleDir: string): VerifyCheckResult {
   const candidates = [
     join(articleDir, "data", "claim_ledger.json"),
     join(articleDir, "claim_ledger.json"),
@@ -372,13 +396,26 @@ export function verifyArticle(opts: VerifyOptions): VerifyReport {
   }
 
   const html = readFileSync(indexHtmlPath, "utf8");
+  const mdPath = join(dir, "index.md");
+  const files = walkFiles(dir);
   const checks: VerifyCheckResult[] = [
-    checkNoPrivateLeaks(dir, opts.forbidMarkers ?? []),
+    checkNoPrivateLeaks(dir, files, opts.forbidMarkers ?? []),
     checkHtmlAssetsAndStudioClean(dir, html),
-    checkSvgs(dir),
-    checkDuplicatesAndParity(dir, html),
+    checkSvgs(files),
+    checkDuplicatesAndParity(html, existsSync(mdPath) ? readFileSync(mdPath, "utf8") : undefined),
     checkClaimLedger(dir),
   ];
+  for (const file of files) {
+    if (file === indexHtmlPath || !/\.html?$/i.test(file)) continue;
+    const page = relative(dir, file);
+    const content = readFileSync(file, "utf8");
+    const check = checkHtmlAssetsAndStudioClean(dir, content, page);
+    for (const dup of findDuplicateSentences(extractHtmlStructure(content).prose)) {
+      check.errors.push(`Duplicate sentence in ${page}: ${JSON.stringify(dup)}`);
+      check.ok = false;
+    }
+    checks.push(check);
+  }
 
   const ok = checks.every((c) => c.ok && (!opts.strict || c.warnings.length === 0));
   return { ok, dir, checks };

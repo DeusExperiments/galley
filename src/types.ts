@@ -23,9 +23,11 @@ export interface DraftMeta {
   title?: string;
   titleHtml?: string;
   originalTitle?: string;
+  originalTitleHtml?: string;
   subtitle?: string;
   subtitleHtml?: string;
   originalSubtitle?: string;
+  originalSubtitleHtml?: string;
   [key: string]: unknown;
 }
 
@@ -33,6 +35,7 @@ export interface HeadingEdit {
   text?: string;
   html?: string;
   originalText?: string;
+  originalHtml?: string;
   [key: string]: unknown;
 }
 
@@ -42,6 +45,7 @@ export interface AddedSection {
   html?: string;
   position?: "before" | "after";
   anchorKey?: string;
+  anchorText?: string;
   [key: string]: unknown;
 }
 
@@ -50,6 +54,7 @@ export interface BlockOp {
   deleted?: boolean;
   mergedInto?: string;
   originalText?: string;
+  originalHtml?: string;
   text?: string;
   paragraphs?: string[];
   paragraphsHtml?: string[];
@@ -60,6 +65,7 @@ export interface InsertedParagraph {
   id: string;
   position?: "before" | "after";
   anchorKey?: string;
+  anchorText?: string;
   text?: string;
   html?: string;
   [key: string]: unknown;
